@@ -45,7 +45,7 @@ _market_turn=0
 class RateLimited(Exception):
     pass
 
-def get_json(path):
+def get_json(path, candle=False):
     global _next_request, _rate_strikes
     if time.monotonic() < _next_request:
         raise RateLimited("GeckoTerminal cooldown active")
@@ -74,10 +74,15 @@ def get_json(path):
                     pass
         _next_request=time.monotonic()+delay
         raise RateLimited("GeckoTerminal HTTP 429: pause requested") from exc
-    if not isinstance(data.get("data"),list):
+    result=data.get("data")
+    if candle:
+        if not isinstance(result,dict):
+            raise ValueError("Unexpected OHLCV response")
+        result=(result.get("attributes") or {}).get("ohlcv_list")
+    if not isinstance(result,list):
         raise ValueError("Unexpected GeckoTerminal response")
     _rate_strikes=0
-    return data["data"]
+    return result
 
 
 def get_market(db):
@@ -552,14 +557,199 @@ def preserve_status(ts, state, error):
     write_status(summary)
     print(json.dumps({"status":state,"error":error,"retry_at":summary["retry_at"],"last_success_at":summary.get("updated_at")}),flush=True)
 
+
+# V8: fixed historical research, entirely separate from V7 order state.
+RESEARCH_DB=DB.parent/"research_v8.sqlite3"
+RESEARCH_RULES=("trend_rider","breakout_retest","volatility_squeeze","rsi_reversion")
+_research_slot=0
+
+def clean_candles(rows,ts):
+    result={}
+    for row in rows:
+        try:
+            t=int(row[0]); o,h,l,c,v=map(float,row[1:6])
+        except (ValueError,TypeError,IndexError,OverflowError):
+            continue
+        if t%300 or t+300>ts or not all(math.isfinite(x) for x in (o,h,l,c,v)):
+            continue
+        if min(o,h,l,c)<=0 or v<0 or h<max(o,c,l) or l>min(o,c,h):
+            continue
+        result[t]=(t,o,h,l,c,v)
+    # No interpolation across missing intervals. Use latest contiguous segment.
+    out=[]
+    for t in sorted(result):
+        if out and t-out[-1][0]!=300:
+            out=[]
+        out.append(result[t])
+    return out
+
+def indicators(b):
+    c=[r[4] for r in b]
+    def ema(xs,n):
+        out=[xs[0]]
+        for x in xs[1:]:out.append(out[-1]+2/(n+1)*(x-out[-1]))
+        return out
+    e20=ema(c,20); e50=ema(c,50)
+    # EMA on completed, UTC-aligned 15-minute bars only.
+    groups={}
+    for r in b:groups.setdefault(r[0]//900,[]).append(r)
+    done={k:rows[-1][4] for k,rows in groups.items() if len(rows)==3}
+    keys=sorted(done)
+    slow=ema([done[k] for k in keys],20) if keys else []
+    fast=ema([done[k] for k in keys],8) if keys else []
+    trends={k:fast[j]>slow[j] for j,k in enumerate(keys)}
+    atr=[]; rsi=[]
+    for i,r in enumerate(b):
+        atr.append(sum(max(q[2]-q[3],abs(q[2]-b[j-1][4]),abs(q[3]-b[j-1][4])) for j,q in enumerate(b[max(1,i-13):i+1],start=max(1,i-13)))/max(1,min(14,i)))
+        changes=[c[j]-c[j-1] for j in range(max(1,i-13),i+1)]
+        gain=sum(max(0,x) for x in changes); loss=sum(max(0,-x) for x in changes)
+        rsi.append(100*gain/(gain+loss) if gain+loss else 50)
+    return c,e20,e50,atr,rsi,trends
+
+def test_period(b,ind,rule,start,end,cost=.012):
+    c,e20,e50,atr,rsi,trends=ind
+    results=[]; i=max(start,65)
+    while i<end-2:
+        t,o,h,l,px,v=b[i]
+        a=atr[i]
+        baseline=sum(x[5] for x in b[i-20:i])/20
+        trend=trends.get((t+300)//900-1,False) and e20[i]>e50[i] and px>e50[i]
+        ceiling=max(x[2] for x in b[i-20:i])
+        # Each rule uses only data available at the signal close.
+        hit=False
+        if a>0 and baseline>0 and .008<=a/px<=.065:
+            if rule=="trend_rider":
+                hit=trend and l<=e20[i]*1.01 and c[i-1]<=e20[i-1]*1.01 and px>e20[i] and px>o and v>=baseline
+            elif rule=="breakout_retest":
+                # Locate an earlier breakout, then require a return to its old ceiling.
+                for k in range(i-5,i):
+                    level=max(x[2] for x in b[k-20:k])
+                    if c[k]>level*1.003 and b[k][5]>=1.3*sum(x[5] for x in b[k-20:k])/20 and l<=level*1.015 and l>=level*.97 and px>level and px>o and trend:
+                        hit=True;break
+            elif rule=="volatility_squeeze":
+                earlier=sum(atr[i-30:i-10])/20
+                recent=sum(atr[i-10:i])/10
+                hit=trend and earlier>0 and recent<.75*earlier and px>ceiling and v>=1.5*baseline
+            elif rule=="rsi_reversion":
+                sideways=abs(e20[i]/e50[i]-1)<.025
+                hit=sideways and rsi[i-1]<30<=rsi[i] and px>o and v>=baseline
+        if not hit:
+            i+=1;continue
+        j=i+1
+        entry=b[j][1]
+        risk=max(1.5*a,.025*entry)
+        if risk>entry*.09 or abs(entry/px-1)>.03:
+            i+=1;continue
+        stop=entry-risk
+        target=entry+max(2.5*risk,.07*entry)
+        exit_px=None; reason="timeout"; peak=entry
+        last=min(j+24,end-1)
+        for k in range(j,last+1):
+            _,op,hi,lo,cl,_=b[k]
+            # Conservative intrabar ordering, gap losses use open, no perfect exits.
+            if op<=stop or lo<=stop:
+                exit_px=min(op,stop);reason="stop";break
+            if op>=target or hi>=target:
+                exit_px=target;reason="target";break
+            peak=max(peak,hi)
+            # Update trailing stop only for NEXT candle.
+            if peak>=entry+1.5*risk:
+                stop=max(stop,entry*(1+cost)/(1-cost)+.08/(15*(1-cost))*entry,peak-2*a)
+        if exit_px is None:
+            k=last;exit_px=b[k][4]
+        pnl=15*(exit_px/entry)*(1-cost)-15*(1+cost)-.08
+        results.append(pnl)
+        i=k+1
+    return results
+
+def metrics(values):
+    gain=sum(x for x in values if x>0);loss=-sum(x for x in values if x<0)
+    equity=200.;peak=equity;dd=0.
+    for x in values:
+        equity+=x;peak=max(peak,equity);dd=max(dd,(peak-equity)/peak)
+    return dict(trades=len(values),net=round(sum(values),4),wins=sum(x>0 for x in values),
+                gross_profit=round(gain,4),gross_loss=round(loss,4),
+                pf=round(gain/loss,3) if loss else None,max_drawdown=round(dd,4))
+
+def research_state():
+    if not RESEARCH_DB.exists():
+        return {"mode":"HISTORICAL_ONLY","results":[],"pools":0,"tested":0}
+    with sqlite3.connect(RESEARCH_DB) as d:
+        rows=d.execute("SELECT pool,name,state,result,attempts FROM cohort ORDER BY pool").fetchall()
+    results=[]
+    for rule in RESEARCH_RULES:
+        tests=[json.loads(r[3])[rule] for r in rows if r[2]=="DONE" and r[3]]
+        def combine(key):
+            m=[a[key] for a in tests]
+            g=sum(a["gross_profit"] for a in m);l=sum(a["gross_loss"] for a in m)
+            return dict(trades=sum(a["trades"] for a in m),net=round(sum(a["net"] for a in m),4),
+                        pf=round(g/l,3) if l else None,positive_pools=sum(a["net"]>0 for a in m),
+                        max_pool_drawdown=max((a["max_drawdown"] for a in m),default=0))
+        train=combine("train");test=combine("test");stress=combine("stress")
+        results.append(dict(strategy=rule,train=train,test=test,stress=stress,eligible_for_review=(
+            len(tests)>=5 and test["trades"]>=50 and test["net"]>0 and test["pf"] is not None and test["pf"]>=1.5
+            and test["positive_pools"]>=3 and test["max_pool_drawdown"]<=.10 and stress["net"]>0)))
+    return dict(mode="HISTORICAL_ONLY",pools=len(rows),tested=sum(r[2]=="DONE" for r in rows),
+                errors=[dict(pool=r[1],state=r[2],attempts=r[4]) for r in rows if r[2] not in ("DONE","WAITING")],
+                results=results,limitations="Fixed current-pool cohort; historical survivorship bias; 5m OHLCV; modeled costs; no live quotes or orders.")
+
+def research_tick(db,ts):
+    with sqlite3.connect(RESEARCH_DB,timeout=20) as d:
+        d.execute("CREATE TABLE IF NOT EXISTS cohort(pool TEXT PRIMARY KEY,name TEXT,state TEXT,result TEXT,attempts INTEGER DEFAULT 0)")
+        d.execute("CREATE TABLE IF NOT EXISTS candles(pool TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(pool,t))")
+        if not d.execute("SELECT 1 FROM cohort LIMIT 1").fetchone():
+            candidates=db.execute("""SELECT pool,MAX(name) AS name,MAX(volume24) AS v FROM prices
+                WHERE ts>=? AND liquidity>=100000 AND volume24>=250000 GROUP BY pool
+                ORDER BY v DESC,pool LIMIT 8""",(ts-1800,)).fetchall()
+            d.executemany("INSERT OR IGNORE INTO cohort(pool,name,state) VALUES(?,?,'WAITING')",[(r["pool"],r["name"]) for r in candidates])
+        row=d.execute("SELECT pool,name FROM cohort WHERE state!='DONE' AND attempts<3 ORDER BY attempts,pool LIMIT 1").fetchone()
+        if not row:return False
+        d.execute("UPDATE cohort SET attempts=attempts+1 WHERE pool=?",(row[0],))
+    try:
+        raw=get_json("pools/"+row[0]+"/ohlcv/minute?aggregate=5&limit=1000&currency=usd&token=base",candle=True)
+        b=clean_candles(raw,ts)
+        if len(b)<240:raise ValueError("Insufficient contiguous candles: "+str(len(b)))
+        split=int(len(b)*.60); ind=indicators(b)
+        results={rule:dict(train=metrics(test_period(b,ind,rule,65,split)),
+                           test=metrics(test_period(b,ind,rule,split,len(b))),
+                           stress=metrics(test_period(b,ind,rule,split,len(b),.02))) for rule in RESEARCH_RULES}
+        with sqlite3.connect(RESEARCH_DB,timeout=20) as d:
+            d.executemany("INSERT OR IGNORE INTO candles VALUES(?,?,?,?,?,?,?)",[(row[0],*r) for r in b])
+            d.execute("UPDATE cohort SET state='DONE',result=? WHERE pool=?",(json.dumps(results),row[0]))
+        print(json.dumps({"v8_pool":row[1],"candles":len(b),"results":results}),flush=True)
+    except RateLimited:
+        with sqlite3.connect(RESEARCH_DB) as d:
+            d.execute("UPDATE cohort SET attempts=attempts-1,state='RATE_LIMITED' WHERE pool=?",(row[0],))
+        raise
+    except (HTTPError,URLError,TimeoutError,ValueError,OSError) as exc:
+        with sqlite3.connect(RESEARCH_DB) as d:
+            d.execute("UPDATE cohort SET state=? WHERE pool=?",(str(exc)[:120],row[0]))
+        print("V8 research: "+str(exc)[:120],flush=True)
+    return True
+
 def main():
     DB.parent.mkdir(parents=True, exist_ok=True)
+    global _research_slot
     ts = now()
     if time.monotonic() < _next_request:
         # The previous 429 status already contains its next retry time.
         return
     db = connect()
     try:
+        _research_slot+=1
+        # Initial research slot, then every 10th eligible tick; no extra requests.
+        if _research_slot==1 or _research_slot%10==0:
+            try:
+                used=research_tick(db,ts)
+            except RateLimited as exc:
+                preserve_status(ts,"RATE_LIMITED",str(exc))
+                used=True
+            if used:
+                try: summary=json.loads(STATUS.read_text(encoding="utf-8"))
+                except (OSError,ValueError): summary={"mode":"PAPER","wallet_connected":False,"updated_at":None,"strategies":[]}
+                summary["research_v8"]=research_state()
+                write_status(summary)
+                return
         market = get_market(db)
         if not parse_pools(market,ts):
             preserve_status(ts,"NO_DATA","No eligible fresh market observations")
@@ -568,7 +758,8 @@ def main():
         summary = publish(db, ts, pools, messages)
         summary["strategies"] = experiment_tick(market, ts)
         summary["strategies"].append(range_tick(market, ts))
-        summary["version"] = "paper-6"
+        summary["version"] = "paper-7"
+        summary["research_v8"]=research_state()
         summary["last_attempt_at"]=summary["updated_at"]
         summary["retry_at"]=None
         write_status(summary)
