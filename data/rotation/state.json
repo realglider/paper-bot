@@ -4,12 +4,12 @@
  "btc_cost": 0.0,
  "rot_cash": 500.0,
  "positions": {},
- "last_scan": 1795996800000,
+ "last_scan": 1796083200000,
  "last_reb": 0,
  "frac": 0.0,
  "fees": 0.0,
  "view": {
-  "day": "2026-11-29",
+  "day": "2026-11-30",
   "frac": 0.0,
   "trends": {
    "50": false,
@@ -17,28 +17,28 @@
    "200": false
   },
   "averages": {
-   "50": 73415.188,
-   "100": 77121.734,
-   "200": 71667.2255
+   "50": 72932.152,
+   "100": 76947.109,
+   "200": 71559.753
   },
-  "btc_close": 60011.8,
-  "checked": 74,
+  "btc_close": 59605.1,
+  "checked": 66,
   "slots": 0,
   "next_rebalance": null,
   "ranking": [
    {
     "coin": "BTC",
     "rank": null,
-    "mom": -0.2299,
+    "mom": -0.2307,
     "trend": false,
-    "vol": 0.461,
+    "vol": 0.459,
     "volume": 177862204,
     "held": false
    },
    {
     "coin": "ETH",
     "rank": null,
-    "mom": -0.2953,
+    "mom": -0.2865,
     "trend": false,
     "vol": 0.646,
     "volume": 73022115,
@@ -47,52 +47,43 @@
    {
     "coin": "XRP",
     "rank": null,
-    "mom": -0.2855,
+    "mom": -0.2743,
     "trend": false,
-    "vol": 0.608,
+    "vol": 0.61,
     "volume": 42256302,
-    "held": false
-   },
-   {
-    "coin": "XMR",
-    "rank": null,
-    "mom": -0.2577,
-    "trend": false,
-    "vol": 0.978,
-    "volume": 28373659,
     "held": false
    },
    {
     "coin": "ZEC",
     "rank": null,
-    "mom": -0.2611,
+    "mom": -0.1542,
     "trend": false,
-    "vol": 1.159,
-    "volume": 19253166,
+    "vol": 1.25,
+    "volume": 20026564,
     "held": false
    },
    {
     "coin": "SOL",
     "rank": null,
-    "mom": -0.2828,
+    "mom": -0.2571,
     "trend": false,
-    "vol": 0.623,
+    "vol": 0.63,
     "volume": 18910985,
     "held": false
    },
    {
     "coin": "PEPE",
     "rank": null,
-    "mom": -0.1575,
+    "mom": -0.1192,
     "trend": false,
-    "vol": 0.874,
+    "vol": 0.886,
     "volume": 13702590,
     "held": false
    },
    {
     "coin": "TAO",
     "rank": null,
-    "mom": -0.2095,
+    "mom": -0.1969,
     "trend": false,
     "vol": 0.805,
     "volume": 9389128,
@@ -101,113 +92,122 @@
    {
     "coin": "NEAR",
     "rank": null,
-    "mom": 0.1159,
+    "mom": 0.1871,
     "trend": false,
-    "vol": 0.936,
-    "volume": 9099988,
+    "vol": 0.957,
+    "volume": 8945593,
     "held": false
    },
    {
     "coin": "BNB",
     "rank": null,
-    "mom": -0.2043,
+    "mom": -0.1999,
     "trend": false,
     "vol": 0.486,
-    "volume": 8481944,
+    "volume": 8224754,
     "held": false
    },
    {
     "coin": "LTC",
     "rank": null,
-    "mom": -0.1604,
+    "mom": -0.1636,
     "trend": false,
-    "vol": 0.653,
+    "vol": 0.655,
     "volume": 7911282,
     "held": false
    },
    {
     "coin": "PIEVERSE",
     "rank": 1,
-    "mom": 2.7893,
+    "mom": 2.438,
     "trend": true,
-    "vol": 2.515,
-    "volume": 7317770,
+    "vol": 2.544,
+    "volume": 7340625,
     "held": false
    },
    {
     "coin": "SUI",
     "rank": null,
-    "mom": -0.1856,
+    "mom": -0.163,
     "trend": false,
-    "vol": 0.77,
+    "vol": 0.777,
     "volume": 7110931,
     "held": false
    },
    {
     "coin": "ASTER",
     "rank": null,
-    "mom": -0.285,
+    "mom": -0.3128,
     "trend": false,
-    "vol": 1.124,
+    "vol": 1.121,
     "volume": 6918091,
     "held": false
    },
    {
     "coin": "UNI",
     "rank": null,
-    "mom": -0.2294,
+    "mom": -0.2459,
     "trend": false,
-    "vol": 1.003,
-    "volume": 6739246,
-    "held": false
-   },
-   {
-    "coin": "AVAX",
-    "rank": null,
-    "mom": -0.184,
-    "trend": false,
-    "vol": 0.777,
-    "volume": 6037207,
+    "vol": 1.018,
+    "volume": 6667940,
     "held": false
    },
    {
     "coin": "DOT",
     "rank": null,
-    "mom": -0.3004,
+    "mom": -0.2722,
     "trend": false,
-    "vol": 0.667,
-    "volume": 5883042,
+    "vol": 0.697,
+    "volume": 6465514,
+    "held": false
+   },
+   {
+    "coin": "AVAX",
+    "rank": null,
+    "mom": -0.1589,
+    "trend": false,
+    "vol": 0.789,
+    "volume": 6037207,
     "held": false
    },
    {
     "coin": "DOGE",
     "rank": null,
-    "mom": -0.2739,
+    "mom": -0.2445,
     "trend": false,
-    "vol": 0.642,
+    "vol": 0.657,
     "volume": 5676582,
     "held": false
    },
    {
     "coin": "AAVE",
     "rank": null,
-    "mom": -0.2756,
+    "mom": -0.2682,
     "trend": false,
-    "vol": 0.757,
-    "volume": 5547269,
+    "vol": 0.763,
+    "volume": 5354233,
     "held": false
    },
    {
     "coin": "LINK",
     "rank": null,
-    "mom": -0.1953,
+    "mom": -0.1948,
     "trend": false,
-    "vol": 0.634,
-    "volume": 5474704,
+    "vol": 0.629,
+    "volume": 5301041,
+    "held": false
+   },
+   {
+    "coin": "ARB",
+    "rank": null,
+    "mom": -0.1293,
+    "trend": false,
+    "vol": 0.809,
+    "volume": 4926695,
     "held": false
    }
   ]
  },
  "started": "2026-11-14T22:18:26Z",
- "btc_mark": 59614.6
+ "btc_mark": 59466.0
 }
