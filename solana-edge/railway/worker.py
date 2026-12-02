@@ -1153,6 +1153,216 @@ def adaptive_state(d,q):
     print(json.dumps({"v10_complete":True,"results":[{"strategy":r["strategy"],"historical_2026":r["holdout"]["return_pct"]} for r in results]}),flush=True)
     return status
 
+
+# V11 Statistical Edge Lab: predeclared research, no orders or live keys.
+import random
+import itertools
+EDGE_MODELS=("residual_drift","residual_reversal","ridge_residual")
+EDGE_FEATURES=("residual_1d","residual_7d","residual_30d","residual_90d","idio_vol","volume_shock","residual_acceleration","beta")
+EDGE_SYMBOLS=tuple(s for s in QSYMS if s!="BTCUSDT")
+EDGE_START=daynum(dt.date(2023,1,1))
+EDGE_FROZEN=daynum(dt.date(2026,12,2))
+EDGE_GROSS=.5
+EDGE_FEE=.003
+EDGE_CARRY=.0003
+
+def edge_z(xs):
+    m=statistics.mean(xs);sd=statistics.pstdev(xs)
+    return [max(-3.,min(3.,(x-m)/sd)) if sd>1e-10 else 0. for x in xs]
+
+def edge_frame(b,t):
+    # At Sunday 00 UTC, Saturday is the most recent completed day.
+    # A Monday open is deliberately one day after the decision.
+    p=t-2
+    if any(any(k not in b[s] for k in range(p-91,p+1)) for s in QSYMS):return {}
+    market=[math.log(b["BTCUSDT"][k][1]/b["BTCUSDT"][k-1][1]) for k in range(p-89,p+1)]
+    m=statistics.mean(market);var=sum((v-m)**2 for v in market)
+    if var<1e-12:return {}
+    raw={}
+    for s in EDGE_SYMBOLS:
+        if statistics.median(b[s][k][2] for k in range(p-29,p+1))<5e6:continue
+        r=[math.log(b[s][k][1]/b[s][k-1][1]) for k in range(p-89,p+1)]
+        avg=statistics.mean(r)
+        beta=sum((x-avg)*(y-m) for x,y in zip(r,market))/var
+        if not .25<=beta<=3:continue
+        resid=[x-beta*y for x,y in zip(r,market)]
+        vol=statistics.pstdev(resid)
+        if vol<1e-6:continue
+        v=statistics.mean(b[s][k][2] for k in range(p-6,p+1))
+        base=statistics.mean(b[s][k][2] for k in range(p-29,p-6))
+        if base<=0:continue
+        raw[s]=dict(beta=beta,features=[resid[-1]/vol,sum(resid[-7:])/(vol*math.sqrt(7)),sum(resid[-30:])/(vol*math.sqrt(30)),sum(resid)/(vol*math.sqrt(90)),vol,math.log(max(v/base,1e-8)),(sum(resid[-7:])/7-sum(resid[-30:])/30)/vol,beta])
+    if len(raw)<6:return {}
+    syms=sorted(raw); columns=[edge_z([raw[s]["features"][j] for s in syms]) for j in range(len(EDGE_FEATURES))]
+    for i,s in enumerate(syms):raw[s]["z"]=[col[i] for col in columns]
+    return raw
+
+def edge_label(b,s,t,beta):
+    if any(t not in b[x] or t+7 not in b[x] for x in (s,"BTCUSDT")):return None
+    return (b[s][t+7][0]/b[s][t][0]-1)-beta*(b["BTCUSDT"][t+7][0]/b["BTCUSDT"][t][0]-1)
+
+def edge_solve(a,y):
+    # Small ridge normal equation solved by partial-pivot Gauss-Jordan.
+    n=len(y);mat=[list(row)+[value] for row,value in zip(a,y)]
+    for j in range(n):
+        k=max(range(j,n),key=lambda k:abs(mat[k][j]))
+        if abs(mat[k][j])<1e-12:return [0.]*n
+        mat[j],mat[k]=mat[k],mat[j]
+        p=mat[j][j];mat[j]=[v/p for v in mat[j]]
+        for k in range(n):
+            if k!=j:
+                p=mat[k][j];mat[k]=[x-p*z for x,z in zip(mat[k],mat[j])]
+    return [row[-1] for row in mat]
+
+def edge_fit(b,frames,t):
+    # Past-only labels, nonoverlapping weeks, embargo until Sunday decision.
+    n=len(EDGE_FEATURES);xx=[[0.]*n for _ in range(n)];xy=[0.]*n;count=0;weeks=0
+    for k in sorted(frames):
+        if k<t-730 or k+7>t-1:continue
+        rows=[(v["z"],edge_label(b,s,k,v["beta"])) for s,v in frames[k].items()]
+        rows=[(x,y) for x,y in rows if y is not None]
+        if len(rows)<6:continue
+        mean=statistics.mean(y for x,y in rows);weeks+=1
+        for x,y in rows:
+            y=max(-.3,min(.3,y-mean));count+=1
+            for i in range(n):
+                xy[i]+=x[i]*y
+                for j in range(n):xx[i][j]+=x[i]*x[j]
+    if weeks<26:return None
+    for j in range(n):xx[j][j]+=.25*count
+    return edge_solve(xx,xy)
+
+def edge_scores(frame,w,model):
+    if model=="ridge_residual" and w is None:return {}
+    return {s:(.6*v["z"][2]+.4*v["z"][1] if model=="residual_drift" else -(.7*v["z"][0]+.3*v["z"][1]) if model=="residual_reversal" else sum(a*b for a,b in zip(w,v["z"]))) for s,v in frame.items()}
+
+def edge_pair(frame,l,s):
+    # Equal opposing estimated market-beta exposures; gross 50%, no leverage.
+    bl,bs=frame[l]["beta"],frame[s]["beta"]
+    return {l:EDGE_GROSS*bs/(bl+bs),s:-EDGE_GROSS*bl/(bl+bs)}
+
+def edge_pick(frame,score):
+    if len(score)<6:return {}
+    ranked=sorted(score,key=lambda s:(score[s],s))
+    return edge_pair(frame,ranked[-1],ranked[0])
+
+def edge_pay(b,t,weights,fee,carry):
+    pnl=0.
+    for s,w in weights.items():
+        ratio=b[s][t+7][0]/b[s][t][0]
+        pnl+=w*(ratio-1)-abs(w)*fee*(1+ratio)
+        if w<0:pnl-=abs(w)*7*carry # hypothetical constant financing charge
+    return pnl
+
+def edge_corr(x,y):
+    if len(x)<3:return None
+    a=statistics.mean(x);b=statistics.mean(y);den=math.sqrt(sum((z-a)**2 for z in x)*sum((z-b)**2 for z in y))
+    return sum((u-a)*(v-b) for u,v in zip(x,y))/den if den>1e-12 else None
+
+def edge_metrics(rows):
+    if not rows:return dict(weeks=0,net_pct=None,benchmark_pct=None,mean_edge_bp=None,ci_low_bp=None,ci_high_bp=None,drawdown_pct=None,win_pct=None,stress_pct=None,positive_weeks=0)
+    eq=base=stress=1.;peak=1.;dd=0.
+    diffs=[]
+    for r in rows:
+        eq*=max(0.,1+r["net"]);base*=max(0.,1+r["random"]);stress*=max(0.,1+r["stress"])
+        peak=max(peak,eq);dd=max(dd,1-eq/peak);diffs.append(r["net"]-r["random"])
+    # Circular block bootstrap, 4-week blocks, familywise 98.33% intervals
+    # for three declared models. Exploratory, not proof after prior searches.
+    rng=random.Random(11073);n=len(diffs);samples=[]
+    for _ in range(1200):
+        v=[]
+        while len(v)<n:
+            j=rng.randrange(n);v.extend(diffs[(j+k)%n] for k in range(4))
+        samples.append(statistics.mean(v[:n])*10000)
+    samples.sort();lo=samples[int(.05/6*len(samples))];hi=samples[min(len(samples)-1,int((1-.05/6)*len(samples)))]
+    return dict(weeks=n,net_pct=round((eq-1)*100,3),benchmark_pct=round((base-1)*100,3),mean_edge_bp=round(statistics.mean(diffs)*10000,2),ci_low_bp=round(lo,2),ci_high_bp=round(hi,2),drawdown_pct=round(dd*100,3),win_pct=round(100*sum(r["net"]>0 for r in rows)/n,2),stress_pct=round((stress-1)*100,3),positive_weeks=sum(r["net"]>0 for r in rows))
+
+def edge_historical(b):
+    begin=daynum(QSTART)+100;end=daynum(QEND)-7
+    frames={t:edge_frame(b,t) for t in range(begin,end) if (t+3)%7==0}
+    history={m:[] for m in EDGE_MODELS};ics={m:[] for m in EDGE_MODELS}
+    for t,frame in frames.items():
+        if t<EDGE_START or len(frame)<6:continue
+        w=edge_fit(b,frames,t)
+        # Exact mean of all ordered random eligible pairs; matched exposure,
+        # dates, fees and beta weighting. Not an investable benchmark curve.
+        benchmark=statistics.mean(edge_pay(b,t,edge_pair(frame,l,s),EDGE_FEE,EDGE_CARRY) for l,s in itertools.permutations(sorted(frame),2))
+        for model in EDGE_MODELS:
+            scores=edge_scores(frame,w,model)
+            pair=edge_pick(frame,scores)
+            if not pair:continue
+            ic=edge_corr([scores[s] for s in sorted(scores)],[edge_label(b,s,t,frame[s]["beta"]) for s in sorted(scores)])
+            if ic is not None:ics[model].append(ic)
+            history[model].append(dict(day=t,net=edge_pay(b,t,pair,EDGE_FEE,EDGE_CARRY),random=benchmark,stress=edge_pay(b,t,pair,.01,.001)))
+    results=[]
+    for model,rows in history.items():
+        years={str(y):edge_metrics([r for r in rows if dt.date(y,1,1)<=dt.date(1970,1,1)+dt.timedelta(days=r["day"])<dt.date(y+1,1,1)]) for y in range(2023,2027)}
+        results.append(dict(strategy=model,overall=edge_metrics(rows),years=years,mean_ic=round(statistics.mean(ics[model]),4) if ics[model] else None,eligible_for_live=False))
+    return results
+
+def edge_forward(d,b):
+    # Persistent prospectively logged forecasts, NEVER backfill a missed issue.
+    # The first eligible date is 2026-12-07. Actual later open prices are proxies.
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS edge_bars(sym TEXT,day INTEGER,o REAL,c REAL,qv REAL,PRIMARY KEY(sym,day));
+    CREATE TABLE IF NOT EXISTS edge_predictions(day INTEGER,model TEXT,issued TEXT,weights TEXT,universe TEXT,outcome TEXT,PRIMARY KEY(day,model));
+    CREATE TABLE IF NOT EXISTS edge_jobs(sym TEXT PRIMARY KEY,attempt INTEGER,error TEXT);
+    """)
+    today=daynum(dt.datetime.now(dt.timezone.utc).date())
+    cutoff=today
+    for r in d.execute("SELECT * FROM edge_bars"):
+        b[r["sym"]][r["day"]]=(r["o"],r["c"],r["qv"])
+    # At most one request per worker tick, refresh only missing completed days.
+    for s in QSYMS:
+        first=max(daynum(QEND),max(b[s])+1)
+        if first>=cutoff or time.monotonic()<_qwait:continue
+        job=d.execute("SELECT attempt FROM edge_jobs WHERE sym=?",(s,)).fetchone()
+        if job and job[0] and time.time()-job[0]<300:continue
+        d.execute("INSERT OR REPLACE INTO edge_jobs VALUES(?,?,NULL)",(s,int(time.time())))
+        try:
+            upper=min(first+1000,cutoff)
+            query=urllib.parse.urlencode(dict(symbol=s,interval="1d",startTime=first*86400000,endTime=upper*86400000-1,limit=1000))
+            data=qparse(s,json.loads(qrequest("https://data-api.binance.vision/api/v3/klines?"+query)),first,upper)
+            if len(data)!=upper-first:raise ValueError("Incomplete new candles")
+            d.executemany("INSERT OR IGNORE INTO edge_bars VALUES(?,?,?,?,?)",data)
+            for sym,k,o,c,qv in data:b[sym][k]=(o,c,qv)
+        except (HTTPError,URLError,TimeoutError,ValueError,OSError) as exc:
+            d.execute("UPDATE edge_jobs SET error=? WHERE sym=?",(str(exc)[:120],s))
+        d.commit();break
+    # Sunday-only issuance for next Monday. No forecast after entry time.
+    nextday=today+1
+    if today>=EDGE_FROZEN and (nextday+3)%7==0:
+        frame=edge_frame(b,nextday)
+        if frame:
+            frames={t:edge_frame(b,t) for t in range(nextday-735,nextday,7)}
+            w=edge_fit(b,frames,nextday)
+            issued=dt.datetime.now(dt.timezone.utc).isoformat()
+            if daynum(dt.datetime.now(dt.timezone.utc).date())==today:
+                for m in EDGE_MODELS:
+                    pair=edge_pick(frame,edge_scores(frame,w,m))
+                    if pair:d.execute("INSERT OR IGNORE INTO edge_predictions VALUES(?,?,?,?,?,NULL)",(nextday,m,issued,json.dumps(pair),json.dumps({s:{"beta":v["beta"]} for s,v in frame.items()})))
+    for r in d.execute("SELECT * FROM edge_predictions WHERE outcome IS NULL").fetchall():
+        t=r["day"];frame=json.loads(r["universe"]);pair=json.loads(r["weights"])
+        if t+7>=today or not all(t in b[s] and t+7 in b[s] for s in frame):continue
+        outcome=dict(day=t,net=edge_pay(b,t,pair,EDGE_FEE,EDGE_CARRY),random=statistics.mean(edge_pay(b,t,edge_pair(frame,l,s),EDGE_FEE,EDGE_CARRY) for l,s in itertools.permutations(sorted(frame),2)),stress=edge_pay(b,t,pair,.01,.001))
+        d.execute("UPDATE edge_predictions SET outcome=? WHERE day=? AND model=?",(json.dumps(outcome),t,r["model"]))
+    d.commit()
+    entries=[dict(day=str(dt.date(1970,1,1)+dt.timedelta(days=r["day"])),model=r["model"],issued=r["issued"],weights=json.loads(r["weights"]),outcome=json.loads(r["outcome"]) if r["outcome"] else None) for r in d.execute("SELECT * FROM edge_predictions ORDER BY day DESC,model")]
+    return dict(phase="PROSPECTIVE_OBSERVATION",first_possible_entry="2026-12-07",predictions=entries[:24],settled=sum(e["outcome"] is not None for e in entries),results=[dict(strategy=m,**edge_metrics([e["outcome"] for e in entries if e["model"]==m and e["outcome"]][::-1])) for m in EDGE_MODELS],errors=[dict(r) for r in d.execute("SELECT sym,error FROM edge_jobs WHERE error IS NOT NULL")])
+
+def edge_state(d,q):
+    if q["phase"]!="BACKTEST_COMPLETE":return {"phase":"WAITING_FOR_DATA","results":[]}
+    b={s:{} for s in QSYMS}
+    for r in d.execute("SELECT * FROM qbars ORDER BY day"):b[r["sym"]][r["day"]]=(r["o"],r["c"],r["qv"])
+    cached=d.execute("SELECT v FROM qmeta WHERE k='edge_v11_fixed_1'").fetchone()
+    if cached:results=json.loads(cached[0])
+    else:
+        results=edge_historical(b)
+        d.execute("INSERT INTO qmeta VALUES('edge_v11_fixed_1',?)",(json.dumps(results),));d.commit()
+        print(json.dumps({"v11_results":[{"model":r["strategy"],"overall":r["overall"]} for r in results]}),flush=True)
+    return dict(phase="BACKTEST_COMPLETE",results=results,forward=edge_forward(d,b),hypotheses=3,gross_exposure=EDGE_GROSS,
+                limitations="Exploratory reused history; fixed surviving universe; beta estimates imperfect; hypothetical shorts using spot opens, assumed funding and costs; no intraday liquidation model. Random benchmark mean across pairs; block-bootstrap intervals exploratory. No live orders.")
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -1165,15 +1375,17 @@ def quant_main():
         qingest(d)
         q=qstate(d)
         adaptive=adaptive_state(d,q)
+        edge=edge_state(d,q)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-10"
+    old["version"]="quant-11"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
     old["quant_v9"]=q
     old["adaptive_v10"]=adaptive
+    old["edge_v11"]=edge
     write_status(old)
     print(json.dumps({"v9_phase":q["phase"],"bars":q["bars"],"complete":q["complete"]}),flush=True)
 
