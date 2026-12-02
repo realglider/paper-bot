@@ -1517,6 +1517,160 @@ def carry_state(d):
     return status
 
 
+
+# Odyssey Signal Center: public Hyperliquid candles, research only.
+# No exchange account credentials, no orders, no private account data.
+ODY_COINS=("BTC","ETH","SOL")
+ODY_STEP=900000
+ODY_RULES=("trend_break","recovery")
+ODY_FEE=.0010  # assumed fee + spread/slippage per side, not account-specific
+ODY_CARRY=.0002 # conservative estimated round-trip funding allowance
+ODY_NEXT=0.
+ODY_TURN=0
+
+def ody_download(coin,start,end):
+    payload=dict(type="candleSnapshot",req=dict(coin=coin,interval="15m",startTime=start,endTime=end))
+    req=urllib.request.Request("https://api.hyperliquid.xyz/info",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","User-Agent":"OdysseyResearch/12"})
+    with urllib.request.urlopen(req,timeout=12) as res:
+        raw=json.load(res)
+    if not isinstance(raw,list):raise ValueError("Invalid Hyperliquid response")
+    out={}
+    for x in raw:
+        try:
+            t=int(x["t"]);o,h,l,c,v=map(float,(x["o"],x["h"],x["l"],x["c"],x["v"]))
+            if t%ODY_STEP or t<start or t>end or not all(math.isfinite(z) for z in (o,h,l,c,v)) or min(o,h,l,c)<=0 or v<0 or h<max(o,l,c) or l>min(o,h,c):continue
+            out[t]=(coin,t,o,h,l,c,v)
+        except (ValueError,TypeError,KeyError,OverflowError):continue
+    return sorted(out.values(),key=lambda x:x[1])
+
+def ody_features(b):
+    out=[]
+    fast=slow=b[0][4]
+    for i,r in enumerate(b):
+        t,o,h,l,c,v=r
+        fast+=(c-fast)*2/21;slow+=(c-slow)*2/81
+        if i<100:
+            out.append(None);continue
+        prev=b[i-20:i]
+        atr=sum(max(b[k][2]-b[k][3],abs(b[k][2]-b[k-1][4]),abs(b[k][3]-b[k-1][4])) for k in range(i-13,i+1))/14
+        vol=sum(x[5] for x in prev)/20
+        recent=[x[4] for x in b[i-20:i]]
+        mean=statistics.mean(recent);sd=statistics.pstdev(recent)
+        out.append(dict(atr=atr,fast=fast,slow=slow,top=max(x[2] for x in prev),bottom=min(x[3] for x in prev),vol=v/max(vol,1e-12),z=(c-mean)/sd if sd>0 else 0,prev_z=(b[i-1][4]-mean)/sd if sd>0 else 0))
+    return out
+
+def ody_signal(b,fs,i,rule):
+    f=fs[i]
+    if not f or f["atr"]<=0:return None
+    t,o,h,l,c,v=b[i]
+    a=f["atr"]
+    # Fixed hypotheses, not optimized on test data.
+    # Require adequate movement relative to costs, avoid extreme candle jumps.
+    if not .0015<=a/c<=.025 or abs(c/o-1)>3*a/c:return None
+    sign=0
+    if rule=="trend_break":
+        if f["fast"]>f["slow"] and c>f["top"] and f["vol"]>=1.3:sign=1
+        elif f["fast"]<f["slow"] and c<f["bottom"] and f["vol"]>=1.3:sign=-1
+    else:
+        if abs(f["fast"]/f["slow"]-1)>.012:return None
+        if f["prev_z"]<-1.7 and f["z"]>f["prev_z"] and c>o and f["vol"]>=1:sign=1
+        elif f["prev_z"]>1.7 and f["z"]<f["prev_z"] and c<o and f["vol"]>=1:sign=-1
+    if not sign:return None
+    risk=max(1.7*a,.003*c)
+    if risk/c>.035:return None
+    return sign,risk
+
+def ody_test(b,fs,rule,begin,end,fee):
+    rows=[];i=max(100,begin)
+    while i<end-10:
+        signal=ody_signal(b,fs,i,rule)
+        if not signal:i+=1;continue
+        side,risk=signal;j=i+1;entry=b[j][1]
+        # Signal at candle close, entry next open; skip material price gaps.
+        if abs(entry-b[i][4])>.5*risk:i+=1;continue
+        stop=entry-side*risk;target=entry+side*2.5*risk
+        exitp=None;reason="timeout"
+        for k in range(j,min(j+8,end)):
+            _,o,h,l,c,v=b[k]
+            if (side>0 and l<=stop) or (side<0 and h>=stop):
+                exitp=min(o,stop) if side>0 else max(o,stop);reason="stop";break
+            if (side>0 and h>=target) or (side<0 and l<=target):
+                exitp=target;reason="target";break
+        if exitp is None:exitp=b[k][4]
+        net=(side*(exitp-entry)-fee*(entry+exitp)-ODY_CARRY*entry)/risk
+        rows.append((b[j][0],b[k][0]+ODY_STEP,net,side,reason))
+        i=k+1
+    return rows
+
+def ody_metrics(rows):
+    vals=[r[2] for r in rows];g=sum(x for x in vals if x>0);l=-sum(x for x in vals if x<0)
+    eq=peak=5000.;dd=0.
+    for x in vals:
+        eq+=x*12.5;peak=max(peak,eq);dd=max(dd,peak-eq)
+    return dict(trades=len(vals),net_r=round(sum(vals),3),mean_r=round(statistics.mean(vals),4) if vals else None,pf=round(g/l,3) if l else None,win_pct=round(100*sum(x>0 for x in vals)/len(vals),1) if vals else None,drawdown_usd=round(dd,2),longs=sum(r[3]>0 for r in rows),shorts=sum(r[3]<0 for r in rows))
+
+def ody_analyze(b,coin,ts):
+    # b has only closed candles, latest contiguous segment.
+    if len(b)<400:return dict(coin=coin,status="INSUFFICIENT_HISTORY",candles=len(b),models=[],candidates=[])
+    fs=ody_features(b);split=int(len(b)*.6);models=[];candidates=[]
+    for rule in ODY_RULES:
+        train=ody_metrics(ody_test(b,fs,rule,100,split,ODY_FEE))
+        test=ody_metrics(ody_test(b,fs,rule,split,len(b),ODY_FEE))
+        stress=ody_metrics(ody_test(b,fs,rule,split,len(b),.0025))
+        # Research only; current rotating history is not independent validation.
+        review=(test["trades"]>=50 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.5 and stress["net_r"]>0)
+        models.append(dict(strategy=rule,train=train,test=test,stress=stress,review_candidate=review,approved=False))
+        hit=ody_signal(b,fs,len(b)-1,rule)
+        if hit:
+            sign,risk=hit;ref=b[-1][4];close=b[-1][0]+ODY_STEP
+            candidates.append(dict(id=coin+":"+rule+":"+str(close),strategy=rule,side="LONG" if sign>0 else "SHORT",reference=ref,stop=ref-sign*risk,target=ref+sign*risk*2.5,close_ms=close,expires_ms=close+ODY_STEP,approved=False))
+    f=fs[-1]
+    return dict(coin=coin,status="RESEARCH",candles=len(b),last_close=b[-1][4],close_ms=b[-1][0]+ODY_STEP,atr=f["atr"],trend="UP" if f["fast"]>f["slow"] else "DOWN",models=models,candidates=candidates,updated_at=dt.datetime.fromtimestamp(ts/1000,dt.timezone.utc).isoformat())
+
+def odyssey_state(d):
+    global ODY_NEXT,ODY_TURN
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS ody_bars(coin TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(coin,t));
+    CREATE TABLE IF NOT EXISTS ody_status(coin TEXT PRIMARY KEY,body TEXT,error TEXT,attempt INTEGER);
+    """)
+    ms=int(time.time()*1000);end=ms-ms%ODY_STEP
+    if time.monotonic()>=ODY_NEXT:
+        coin=ODY_COINS[ODY_TURN%len(ODY_COINS)];ODY_TURN+=1
+        ODY_NEXT=time.monotonic()+45
+        try:
+            last=d.execute("SELECT MAX(t) FROM ody_bars WHERE coin=?",(coin,)).fetchone()[0]
+            start=max(end-4500*ODY_STEP,last-4*ODY_STEP) if last else end-4500*ODY_STEP
+            data=ody_download(coin,start,ms)
+            closed=[r for r in data if r[1]+ODY_STEP<=ms]
+            if not closed:raise ValueError("No closed candles returned")
+            d.executemany("INSERT OR REPLACE INTO ody_bars VALUES(?,?,?,?,?,?,?)",closed)
+            d.execute("DELETE FROM ody_bars WHERE coin=? AND t<?",(coin,end-4500*ODY_STEP))
+            b=[]
+            for row in d.execute("SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t",(coin,)):
+                row=tuple(row)
+                if b and row[0]!=b[-1][0]+ODY_STEP:b=[]
+                b.append(row)
+            result=ody_analyze(b,coin,ms)
+            result["indicative_price"]=data[-1][5]
+            result["quote_ms"]=ms
+            d.execute("INSERT OR REPLACE INTO ody_status VALUES(?,?,NULL,?)",(coin,json.dumps(result),ms))
+            print(json.dumps({"odyssey_market":coin,"candles":len(b),"candidates":len(result["candidates"])}),flush=True)
+        except (HTTPError,URLError,TimeoutError,ValueError,OSError) as exc:
+            if isinstance(exc,HTTPError) and exc.code==429:ODY_NEXT=time.monotonic()+120
+            d.execute("INSERT OR IGNORE INTO ody_status VALUES(?,NULL,NULL,?)",(coin,ms))
+            d.execute("UPDATE ody_status SET error=?,attempt=? WHERE coin=?",(str(exc)[:160],ms,coin))
+        d.commit()
+    markets=[]
+    for coin in ODY_COINS:
+        row=d.execute("SELECT * FROM ody_status WHERE coin=?",(coin,)).fetchone()
+        item=json.loads(row["body"]) if row and row["body"] else dict(coin=coin,status="WAITING",models=[],candidates=[],candles=0)
+        item["error"]=row["error"] if row else None
+        item["stale"]=not item.get("quote_ms") or ms-item["quote_ms"]>240000 or bool(item["error"]) or not item.get("close_ms") or ms-item["close_ms"]>ODY_STEP+240000
+        # Expired observations are never presented as current setups.
+        item["candidates"]=[x for x in item["candidates"] if not item["stale"] and x["expires_ms"]>ms]
+        markets.append(item)
+    return dict(mode="RESEARCH_ONLY",markets=markets,updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Rolling 15-minute history, not independent validation; next-open model fills, conservative stop-first, estimated costs. No challenge account connection or actual quotes.")
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -1533,10 +1687,11 @@ def quant_main():
         carry_setup(d)
         carry_ingest(d)
         carry=carry_state(d)
+        odyssey=odyssey_state(d)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-11.1"
+    old["version"]="quant-12"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
@@ -1544,6 +1699,7 @@ def quant_main():
     old["adaptive_v10"]=adaptive
     old["edge_v11"]=edge
     old["carry_v11"]=carry
+    old["odyssey_v12"]=odyssey
     write_status(old)
     print(json.dumps({"v9_phase":q["phase"],"bars":q["bars"],"complete":q["complete"]}),flush=True)
 
