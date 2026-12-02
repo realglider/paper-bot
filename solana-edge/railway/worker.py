@@ -1721,6 +1721,65 @@ def ody_analyze(b,coin,ts):
     f=fs[-1]
     return dict(coin=coin,status="RESEARCH",candles=len(b),last_close=b[-1][4],close_ms=b[-1][0]+ODY_STEP,atr=f["atr"],trend="UP" if f["fast"]>f["slow"] else "DOWN",models=models,candidates=candidates,updated_at=dt.datetime.fromtimestamp(ts/1000,dt.timezone.utc).isoformat())
 
+
+# V12.2: freeze two exploratory candidates for a prospective observation.
+# Actual challenge orders remain entirely manual; no account access.
+ODY_FOCUS={"BTC":"utc_opening_range","SOL":"efficiency_pullback"}
+def ody_forward(d,markets,ms):
+    d.execute("""CREATE TABLE IF NOT EXISTS ody_forward_v1(
+        id TEXT PRIMARY KEY,coin TEXT,rule TEXT,issued INTEGER,entry_t INTEGER,
+        setup TEXT,state TEXT,outcome TEXT)""")
+    for m in markets:
+        coin=m["coin"];rule=ODY_FOCUS.get(coin)
+        if not rule or m["stale"]:continue
+        for c in m.get("candidates",[]):
+            if c["strategy"]!=rule or c["expires_ms"]<=ms:continue
+            if d.execute("SELECT 1 FROM ody_forward_v1 WHERE coin=? AND rule=? AND state='PENDING'",(coin,rule)).fetchone():continue
+            # First complete bar beginning AFTER issuance; never backdate fill.
+            entry_t=(ms//ODY_STEP+1)*ODY_STEP
+            d.execute("INSERT OR IGNORE INTO ody_forward_v1 VALUES(?,?,?,?,?,?,'PENDING',NULL)",(c["id"],coin,rule,ms,entry_t,json.dumps(c)))
+    for r in d.execute("SELECT * FROM ody_forward_v1 WHERE state='PENDING'").fetchall():
+        c=json.loads(r["setup"]);start=r["entry_t"];hold=ody_holding(r["rule"])
+        if ms<start+ODY_STEP:continue
+        bars=d.execute("SELECT t,o,h,l,c FROM ody_bars WHERE coin=? AND t>=? AND t<? ORDER BY t",(r["coin"],start,start+hold*ODY_STEP)).fetchall()
+        if not bars or bars[0]["t"]!=start:
+            if ms>start+(hold+4)*ODY_STEP:d.execute("UPDATE ody_forward_v1 SET state='DATA_GAP' WHERE id=?",(r["id"],))
+            continue
+        entry=bars[0]["o"];risk=abs(c["reference"]-c["stop"]);side=1 if c["side"]=="LONG" else -1
+        if risk<=0 or abs(entry-c["reference"])>.5*risk:
+            d.execute("UPDATE ody_forward_v1 SET state='SKIPPED_PRICE' WHERE id=?",(r["id"],));continue
+        stop=entry-side*risk;target=entry+side*risk*ody_reward(r["rule"])
+        exitp=None;reason=None;end=None;gap=False
+        for i,b in enumerate(bars):
+            if b["t"]!=start+i*ODY_STEP:gap=True;break
+            if (side>0 and b["l"]<=stop) or (side<0 and b["h"]>=stop):
+                exitp=min(b["o"],stop) if side>0 else max(b["o"],stop);reason="STOP"
+            elif (side>0 and b["h"]>=target) or (side<0 and b["l"]<=target):
+                exitp=target;reason="TARGET"
+            elif i==hold-1:exitp=b["c"];reason="TIME"
+            if exitp is not None:end=b["t"]+ODY_STEP;break
+        if gap:
+            d.execute("UPDATE ody_forward_v1 SET state='DATA_GAP' WHERE id=?",(r["id"],));continue
+        if exitp is None:
+            if ms>start+(hold+4)*ODY_STEP:d.execute("UPDATE ody_forward_v1 SET state='DATA_GAP' WHERE id=?",(r["id"],))
+            continue
+        qty=min(5/(risk+ODY_FEE*(entry+stop)+ODY_CARRY*entry),1000/entry)
+        pnl=qty*(side*(exitp-entry)-ODY_FEE*(entry+exitp)-ODY_CARRY*entry)
+        out=dict(entry=entry,exit=exitp,stop=stop,target=target,qty=qty,net_usd=round(pnl,4),reason=reason,closed_ms=end)
+        d.execute("UPDATE ody_forward_v1 SET state='SETTLED',outcome=? WHERE id=?",(json.dumps(out),r["id"]))
+    d.commit()
+    entries=[]
+    for r in d.execute("SELECT * FROM ody_forward_v1 ORDER BY issued DESC LIMIT 50"):
+        entries.append(dict(id=r["id"],coin=r["coin"],strategy=r["rule"],issued_ms=r["issued"],entry_ms=r["entry_t"],state=r["state"],setup=json.loads(r["setup"]),outcome=json.loads(r["outcome"]) if r["outcome"] else None))
+    counts={r[0]:r[1] for r in d.execute("SELECT state,COUNT(*) FROM ody_forward_v1 GROUP BY state")}
+    net=sum(json.loads(r[0])["net_usd"] for r in d.execute("SELECT outcome FROM ody_forward_v1 WHERE state='SETTLED'"))
+    focus=[]
+    for m in markets:
+        rule=ODY_FOCUS.get(m["coin"])
+        if rule:
+            focus.append(dict(coin=m["coin"],strategy=rule,stale=m["stale"],candidates=[c for c in m["candidates"] if c["strategy"]==rule]))
+    return dict(mode="MANUAL_EXPERIMENT",focus=focus,entries=entries,counts=counts,net_usd=round(net,4),model_risk_usd=5,approved=False,limitations="Research candidates only; actual orders manual. Forward model uses first full candle open after issue, not manual execution, and estimates costs.")
+
 def odyssey_state(d):
     global ODY_NEXT,ODY_TURN
     d.executescript("""
@@ -1763,7 +1822,7 @@ def odyssey_state(d):
         # Expired observations are never presented as current setups.
         item["candidates"]=[x for x in item["candidates"] if not item["stale"] and x["expires_ms"]>ms]
         markets.append(item)
-    return dict(mode="RESEARCH_ONLY",markets=markets,updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Rolling 15-minute history, not independent validation; next-open model fills, conservative stop-first, estimated costs. No challenge account connection or actual quotes.")
+    return dict(mode="RESEARCH_ONLY",markets=markets,forward=ody_forward(d,markets,ms),updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Rolling 15-minute history, not independent validation; next-open model fills, conservative stop-first, estimated costs. No challenge account connection or actual quotes.")
 
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
@@ -1785,7 +1844,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-12.1"
+    old["version"]="quant-12.2"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
