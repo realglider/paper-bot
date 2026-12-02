@@ -1898,6 +1898,137 @@ def odyssey_state(d):
         seen.add(c["coin"]);unique.append(c)
     return dict(mode="RESEARCH_ONLY",markets=markets,forward=ody_forward(d,markets,ms),scanner=dict(assets=len(assets),crypto_count=sum(":" not in c for c in coins),extra_count=sum(":" in c for c in coins),ranked_ms=u.get("ranked_ms"),rank_error=u.get("error"),rank_fresh=ranked_fresh,screened_models=eligible,ready=sum(not m["stale"] and m["status"]=="RESEARCH" for m in markets),setups=unique,ranking="24h Hyperliquid notional turnover, Upcomers catalog intersection"),updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Exploratory rolling history and multiple comparisons; no independent validation or account access. Catalog availability and fills must be checked in trust.trade.")
 
+
+# Telegram notifications: opt-in private-chat pairing, no trading commands.
+# Credentials are read exclusively from environment variables, never logged.
+import hashlib
+import hmac
+import re
+TG_NEXT=0.
+TG_NAMES={"utc_opening_range":"Opening Range","efficiency_pullback":"Efficiency Pullback","trend_break":"Trend Break","recovery":"Recovery","failed_breakout":"Failed Breakout","compression_release":"Compression Release"}
+def tg_call(token,method,payload):
+    # Never return or print exception descriptions: URLs can contain the token.
+    req=urllib.request.Request("https://api.telegram.org/bot"+token+"/"+method,data=json.dumps(payload).encode(),headers={"Content-Type":"application/json"})
+    try:
+        with urllib.request.urlopen(req,timeout=8) as res:result=json.load(res)
+        if not isinstance(result,dict) or result.get("ok") is not True:raise ValueError("Invalid Telegram result")
+        return result.get("result")
+    except HTTPError as exc:
+        global TG_NEXT
+        if exc.code==429:TG_NEXT=time.monotonic()+120
+        raise RuntimeError("Telegram HTTP "+str(exc.code)) from None
+    except (URLError,TimeoutError,OSError,ValueError):
+        raise RuntimeError("Telegram request failed") from None
+def tg_size(c):
+    try:
+        ref,sl,tp=map(float,(c["reference"],c["stop"],c["target"]))
+        if not all(math.isfinite(x) and x>0 for x in (ref,sl,tp)):return None
+        side=1 if c["side"]=="LONG" else -1 if c["side"]=="SHORT" else 0
+        if not side:return None
+        n=max(0,min(8,4-math.floor(math.log10(ref))))
+        scale=10**n
+        entry=math.floor(ref*scale+.5)/scale
+        stop=(math.floor(sl*scale) if side>0 else math.ceil(sl*scale))/scale
+        target=(math.floor(tp*scale) if side>0 else math.ceil(tp*scale))/scale
+        if min(entry,stop,target)<=0 or side*(entry-stop)<=0 or side*(target-entry)<=0:return None
+        loss=abs(entry-stop)+ODY_FEE*(entry+stop)+ODY_CARRY*entry
+        gain=side*(target-entry)-ODY_FEE*(entry+target)-ODY_CARRY*entry
+        dec=max(0,min(8,int(c["sz_decimals"])))
+        qs=10**dec
+        qty=math.floor(min(5/loss,1000/entry)*qs)/qs
+        order=qty*entry
+        if qty<=0 or order<10 or gain<=0:return None
+        return dict(entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec)
+    except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):return None
+def tg_message(c,z):
+    def fmt(x,n):
+        return f"{x:,.{n}f}".replace(",","_").replace(".",",").replace("_",".")
+    label=c.get("label",c["coin"]);name=TG_NAMES.get(c["strategy"],c["strategy"])
+    expires=dt.datetime.fromtimestamp(c["expires_ms"]/1000,dt.timezone.utc).strftime("%H:%M UTC")
+    return "\n".join([
+        "ODYSSEY QUANT | Experimentelles Setup",
+        "",
+        ("🟢 LONG" if c["side"]=="LONG" else "🔴 SHORT")+" "+label+" | "+fmt(z["pct"],3)+" %",
+        "Entry: "+fmt(z["entry"],z["n"])+" $",
+        "TP: "+fmt(z["target"],z["n"])+" $",
+        "SL: "+fmt(z["stop"],z["n"])+" $",
+        "Menge: "+fmt(z["qty"],z["dec"])+" "+label,
+        "Orderwert: "+fmt(z["order"],2)+" $",
+        "Modellrisiko: "+fmt(z["loss"],2)+" $",
+        "Modellgewinn am Ziel: "+fmt(z["profit"],2)+" $",
+        "",
+        name+" | Gültig bis "+expires,
+        "Nicht unabhängig validiert. Kein Kontozugriff; Kurs, Menge und Verlustlimits im Terminal prüfen. Prozent = Orderwert / 5.000 $, kein Hebel.",
+        "https://solana-edge-mobile.vercel.app",
+        "https://trade.upcomers.com"
+    ])
+def telegram_state(d,odyssey):
+    global TG_NEXT
+    token=os.environ.get("TELEGRAM_BOT_TOKEN","").strip()
+    code=os.environ.get("TELEGRAM_PAIR_CODE","").strip()
+    status=dict(state="NOT_CONFIGURED",paired=False,sent=0,failed=0)
+    if not token or not code:return status
+    if not re.fullmatch(r"[0-9]+:[A-Za-z0-9_-]+",token) or not re.fullmatch(r"[A-Za-z0-9_-]{16,64}",code):
+        status["state"]="INVALID_CONFIG";return status
+    # A new token or pairing code invalidates the old private recipient.
+    ident=hashlib.sha256((token+"\0"+code).encode()).hexdigest()
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS tg_pair_v1(k TEXT PRIMARY KEY,chat INTEGER,offset INTEGER DEFAULT 0,confirmed INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS tg_outbox_v1(k TEXT,id TEXT,state TEXT,attempt INTEGER,PRIMARY KEY(k,id));
+    """)
+    d.execute("INSERT OR IGNORE INTO tg_pair_v1(k) VALUES(?)",(ident,));d.commit()
+    pair=d.execute("SELECT * FROM tg_pair_v1 WHERE k=?",(ident,)).fetchone()
+    status["paired"]=pair["chat"] is not None
+    status["state"]="PAIRED" if status["paired"] else "WAITING_FOR_PAIR"
+    counts=dict(d.execute("SELECT state,COUNT(*) FROM tg_outbox_v1 WHERE k=? GROUP BY state",(ident,)).fetchall())
+    status["sent"]=counts.get("SENT",0);status["failed"]=counts.get("FAILED",0)+counts.get("ATTEMPTED",0)
+    if time.monotonic()<TG_NEXT:return status
+    TG_NEXT=time.monotonic()+25
+    try:
+        chat=pair["chat"]
+        if chat is None:
+            updates=tg_call(token,"getUpdates",dict(offset=pair["offset"],limit=100,timeout=0,allowed_updates=["message"]))
+            if not isinstance(updates,list):raise RuntimeError("Invalid Telegram updates")
+            offset=pair["offset"]
+            for u in updates:
+                offset=max(offset,int(u["update_id"])+1)
+                m=u.get("message",{});c=m.get("chat",{});sender=m.get("from",{})
+                text=m.get("text","")
+                if chat is None and c.get("type")=="private" and c.get("id")==sender.get("id") and isinstance(c.get("id"),int) and c["id"]>0 and abs(time.time()-m.get("date",0))<900 and hmac.compare_digest(str(text).encode(),("/start "+code).encode()):
+                    chat=c["id"]
+            d.execute("UPDATE tg_pair_v1 SET chat=?,offset=? WHERE k=?",(chat,offset,ident));d.commit()
+            if chat is None:return status
+            status["paired"]=True;status["state"]="PAIRED"
+        if not pair["confirmed"]:
+            # Acknowledgement is marked before sending to avoid repeats after timeout.
+            d.execute("UPDATE tg_pair_v1 SET confirmed=1 WHERE k=?",(ident,));d.commit()
+            tg_call(token,"sendMessage",dict(chat_id=chat,text="✅ Odyssey Quant verbunden. Du erhältst neue experimentelle Setups aus dem Scanner. Kein automatischer Handel.\nhttps://solana-edge-mobile.vercel.app",link_preview_options={"is_disabled":True}))
+            return status
+        scanner=odyssey.get("scanner",{})
+        if not scanner.get("rank_fresh"):return status
+        markets={m["coin"]:m for m in odyssey.get("markets",[])}
+        for c in scanner.get("setups",[]):
+            ms=int(time.time()*1000);m=markets.get(c["coin"],{})
+            if c["expires_ms"]<=ms or m.get("stale",True) or ms-m.get("quote_ms",0)>240000:continue
+            if abs(m.get("indicative_price",0)-c["reference"])>.25*abs(c["reference"]-c["stop"]):continue
+            z=tg_size(c)
+            if not z:continue
+            if d.execute("SELECT 1 FROM tg_outbox_v1 WHERE k=? AND id=?",(ident,c["id"])).fetchone():continue
+            # At-most-once delivery attempt; uncertain delivery is not retried.
+            d.execute("INSERT INTO tg_outbox_v1 VALUES(?,?,'ATTEMPTED',?)",(ident,c["id"],ms));d.commit()
+            try:
+                tg_call(token,"sendMessage",dict(chat_id=chat,text=tg_message(c,z),link_preview_options={"is_disabled":True}))
+                d.execute("UPDATE tg_outbox_v1 SET state='SENT' WHERE k=? AND id=?",(ident,c["id"]));status["sent"]+=1
+            except RuntimeError:
+                d.execute("UPDATE tg_outbox_v1 SET state='FAILED' WHERE k=? AND id=?",(ident,c["id"]));status["failed"]+=1
+                raise
+            finally:d.commit()
+            break
+    except (RuntimeError,ValueError,TypeError,KeyError):
+        status["state"]="DELIVERY_ERROR"
+        TG_NEXT=max(TG_NEXT,time.monotonic()+60)
+    return status
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -1915,10 +2046,11 @@ def quant_main():
         carry_ingest(d)
         carry=carry_state(d)
         odyssey=odyssey_state(d)
+        odyssey["telegram"]=telegram_state(d,odyssey)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-12.4"
+    old["version"]="quant-12.5"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
