@@ -1363,6 +1363,160 @@ def edge_state(d,q):
     return dict(phase="BACKTEST_COMPLETE",results=results,forward=edge_forward(d,b),hypotheses=3,gross_exposure=EDGE_GROSS,
                 limitations="Exploratory reused history; fixed surviving universe; beta estimates imperfect; hypothetical shorts using spot opens, assumed funding and costs; no intraday liquidation model. Random benchmark mean across pairs; block-bootstrap intervals exploratory. No live orders.")
 
+
+# V11.1: investigate structural carry with actual historical funding payments
+# and perpetual futures candles, not spot-derived hypothetical shorts.
+CARRY_SYMS=("BTCUSDT","ETHUSDT","SOLUSDT")
+CARRY_START=daynum(dt.date(2024,1,1))*86400000
+CARRY_END=daynum(QEND)*86400000
+CARRY_LEG=.25
+
+def carry_setup(d):
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS carry_funding(sym TEXT,t INTEGER,rate REAL,mark REAL,PRIMARY KEY(sym,t));
+    CREATE TABLE IF NOT EXISTS carry_perp(sym TEXT,day INTEGER,o REAL,h REAL,l REAL,c REAL,PRIMARY KEY(sym,day));
+    CREATE TABLE IF NOT EXISTS carry_jobs(sym TEXT,kind TEXT,cursor INTEGER,source TEXT DEFAULT 'api',attempts INTEGER DEFAULT 0,error TEXT,PRIMARY KEY(sym,kind));
+    """)
+    d.executemany("INSERT OR IGNORE INTO carry_jobs(sym,kind,cursor) VALUES(?,?,?)",[(s,k,CARRY_START) for s in CARRY_SYMS for k in ("funding","perp")])
+    d.commit()
+
+def carry_zip(url):
+    raw=qrequest(url)
+    with zipfile.ZipFile(io.BytesIO(raw)) as z:
+        name=next(n for n in z.namelist() if n.endswith(".csv"))
+        return list(csv.reader(io.StringIO(z.read(name).decode("utf-8-sig"))))
+
+def carry_ingest(d):
+    if time.monotonic()<_qwait:return
+    job=d.execute("SELECT * FROM carry_jobs WHERE cursor<? AND attempts<3 ORDER BY cursor,kind,sym LIMIT 1",(CARRY_END,)).fetchone()
+    if not job:return
+    sym,kind,cur,source=job["sym"],job["kind"],job["cursor"],job["source"]
+    try:
+        if source=="api":
+            limit=1000
+            upper=min(CARRY_END,cur+(200 if kind=="funding" else 1000)*86400000)
+            params=dict(symbol=sym,startTime=cur,endTime=upper-1,limit=limit)
+            endpoint="fundingRate" if kind=="funding" else "klines"
+            if kind=="perp":params["interval"]="1d"
+            try:
+                raw=json.loads(qrequest("https://fapi.binance.com/fapi/v1/"+endpoint+"?"+urllib.parse.urlencode(params)))
+            except HTTPError as exc:
+                if exc.code not in (403,451):raise
+                d.execute("UPDATE carry_jobs SET source='archive',attempts=0,error=? WHERE sym=? AND kind=?",("Public API unavailable; using public archives",sym,kind));d.commit();return
+            if not isinstance(raw,list) or not raw:raise ValueError("Empty or invalid futures API data")
+            nxt=upper
+            if len(raw)==limit and kind=="funding":nxt=min(upper,max(int(x["fundingTime"]) for x in raw)+1)
+        else:
+            date=dt.datetime.fromtimestamp(cur/1000,dt.timezone.utc).date()
+            nxtdate=dt.date(date.year+(date.month==12),1 if date.month==12 else date.month+1,1)
+            upper=nxt=min(CARRY_END,daynum(nxtdate)*86400000)
+            month=date.strftime("%Y-%m")
+            root="https://data.binance.vision/data/futures/um/monthly/"
+            if kind=="funding":
+                raw=carry_zip(root+"fundingRate/"+sym+"/"+sym+"-fundingRate-"+month+".zip")
+            else:
+                raw=carry_zip(root+"klines/"+sym+"/1d/"+sym+"-1d-"+month+".zip")
+        rows={}
+        for x in raw:
+            try:
+                if kind=="funding":
+                    if source=="api":t=int(x["fundingTime"]);rate=float(x["fundingRate"]);mark=float(x.get("markPrice") or 0)
+                    else:t=int(x[0]);rate=float(x[2]);mark=0.
+                    if t>100_000_000_000_000:t//=1000
+                    if not cur<=t<upper or not math.isfinite(rate) or abs(rate)>.1:continue
+                    rows[t]=(sym,t,rate,mark if math.isfinite(mark) and mark>0 else None)
+                else:
+                    t=int(x[0]);op,hi,lo,cl=map(float,x[1:5])
+                    if t>100_000_000_000_000:t//=1000
+                    if t%86400000 or not cur<=t<upper or not all(math.isfinite(v) for v in (op,hi,lo,cl)) or min(op,hi,lo,cl)<=0 or hi<max(op,cl,lo) or lo>min(op,cl,hi):continue
+                    rows[t]=(sym,t//86400000,op,hi,lo,cl)
+            except (ValueError,TypeError,KeyError,IndexError,OverflowError):continue
+        if not rows or nxt<=cur:raise ValueError("No valid futures rows")
+        if kind=="funding":d.executemany("INSERT OR IGNORE INTO carry_funding VALUES(?,?,?,?)",rows.values())
+        else:d.executemany("INSERT OR IGNORE INTO carry_perp VALUES(?,?,?,?,?,?)",rows.values())
+        d.execute("UPDATE carry_jobs SET cursor=?,attempts=0,error=NULL WHERE sym=? AND kind=?",(nxt,sym,kind));d.commit()
+        print(json.dumps({"carry_import":sym,"kind":kind,"rows":len(rows),"source":source}),flush=True)
+    except (HTTPError,URLError,TimeoutError,ValueError,OSError,zipfile.BadZipFile,StopIteration) as exc:
+        rate_limited=isinstance(exc,HTTPError) and exc.code in (429,418)
+        d.execute("UPDATE carry_jobs SET attempts=attempts+?,error=? WHERE sym=? AND kind=?",(0 if rate_limited else 1,str(exc)[:150],sym,kind));d.commit()
+
+def carry_test(spot,perp,fund,begin,end,rule,fee):
+    # 28-day disjoint positions: spot long and equal token quantity short perp.
+    # Previous 28 days select coin; no funding forecast from held period.
+    equity=200.;peak=equity;dd=0.;fund_total=0.;basis_total=0.;cost_total=0.;positions=0;margin_alerts=0;skips=0
+    for start in range(begin+28,end-27,28):
+        finish=start+28
+        if finish>end:break
+        candidates=[]
+        for s in CARRY_SYMS:
+            prior=sum(r[1] for day in range(start-28,start) for r in fund[s][day])
+            basis=perp[s][start-1][3]/spot[s][start-1][1]-1
+            if rule=="btc_carry" and s!="BTCUSDT":continue
+            if rule=="selective_carry" and (prior<=4*fee or abs(basis)>.015):continue
+            candidates.append((prior,s))
+        if not candidates:skips+=1;continue
+        _,s=max(candidates)
+        entry_spot=spot[s][start][0];entry_perp=perp[s][start][0]
+        qty=equity*CARRY_LEG/max(entry_spot,entry_perp)
+        opening=qty*fee*(entry_spot+entry_perp)
+        funding=0.;base=equity
+        for day in range(start,finish):
+            op,hi,lo,cl=perp[s][day]
+            # Conservative margin screen using traded futures high, not actual mark high.
+            # Cannot determine actual liquidation from daily data.
+            short_collateral=base-qty*entry_spot-opening+funding
+            if short_collateral+qty*(entry_perp-hi)<.01*qty*hi:margin_alerts+=1
+            for t,rate,mark in fund[s][day]:
+                if t<=start*86400000:continue
+                funding+=qty*rate*(mark if mark else (op+cl)/2)
+            mtm=base-opening+funding+qty*(spot[s][day][1]-entry_spot+entry_perp-cl)
+            peak=max(peak,mtm);dd=max(dd,1-mtm/peak)
+        # Exit at last completed day's close (not next day's opening).
+        spot_exit=spot[s][finish-1][1];perp_exit=perp[s][finish-1][3]
+        basis_pnl=qty*(spot_exit-entry_spot+entry_perp-perp_exit)
+        cost=opening+qty*fee*(spot_exit+perp_exit)
+        equity=base+funding+basis_pnl-cost
+        fund_total+=funding;basis_total+=basis_pnl;cost_total+=cost;positions+=1
+        peak=max(peak,equity);dd=max(dd,1-equity/peak)
+        if equity<=0:break
+    return dict(return_pct=round((equity/200-1)*100,3),end=round(equity,4),funding=round(fund_total,4),basis_pnl=round(basis_total,4),costs=round(cost_total,4),drawdown_pct=round(dd*100,3),positions=positions,skipped=skips,margin_alerts=margin_alerts)
+
+def carry_state(d):
+    carry_setup(d)
+    jobs=[dict(r) for r in d.execute("SELECT * FROM carry_jobs ORDER BY sym,kind")]
+    counts={s:{"funding":d.execute("SELECT COUNT(*) FROM carry_funding WHERE sym=?",(s,)).fetchone()[0],"perp":d.execute("SELECT COUNT(*) FROM carry_perp WHERE sym=?",(s,)).fetchone()[0]} for s in CARRY_SYMS}
+    status=dict(phase="IMPORTING",counts=counts,jobs=[dict(symbol=r["sym"],kind=r["kind"],source=r["source"],progress=round(100*(r["cursor"]-CARRY_START)/(CARRY_END-CARRY_START),1),error=r["error"]) for r in jobs],results=[],
+                limitations="Actual funding rates and futures traded prices; missing funding mark uses daily average proxy. Equal token quantities, 25% capital per leg; margin screen approximate, no live fees, orderbook or venue risks.")
+    if not all(r["cursor"]>=CARRY_END for r in jobs):
+        if all(r["cursor"]>=CARRY_END or r["attempts"]>=3 for r in jobs):status["phase"]="DATA_BLOCKED"
+        return status
+    cached=d.execute("SELECT v FROM qmeta WHERE k='carry_v1'").fetchone()
+    if cached:status.update(json.loads(cached[0]));return status
+    spot={s:{} for s in CARRY_SYMS};perp={s:{} for s in CARRY_SYMS};fund={s:{} for s in CARRY_SYMS}
+    begin=CARRY_START//86400000;end=CARRY_END//86400000
+    for r in d.execute("SELECT * FROM qbars WHERE day>=? AND day<?",(begin,end)):
+        if r["sym"] in spot:spot[r["sym"]][r["day"]]=(r["o"],r["c"])
+    for r in d.execute("SELECT * FROM carry_perp"):perp[r["sym"]][r["day"]]=(r["o"],r["h"],r["l"],r["c"])
+    approximate=total=0
+    for r in d.execute("SELECT * FROM carry_funding ORDER BY t"):
+        if not CARRY_START<=r["t"]<CARRY_END:continue
+        fund[r["sym"]].setdefault(r["t"]//86400000,[]).append((r["t"],r["rate"],r["mark"]))
+        total+=1;approximate+=r["mark"] is None
+    gaps=[]
+    for s in CARRY_SYMS:
+        if any(day not in spot[s] or day not in perp[s] or day not in fund[s] for day in range(begin,end)):gaps.append(s+": missing day");continue
+        times=[r[0] for day in range(begin,end) for r in fund[s][day]]
+        if times[0]-CARRY_START>12*3600000 or CARRY_END-times[-1]>12*3600000 or any(y-x>12*3600000 for x,y in zip(times,times[1:])):gaps.append(s+": funding gap")
+    if gaps:
+        status["phase"]="DATA_BLOCKED";status["gaps"]=gaps;return status
+    results=[]
+    for rule in ("btc_carry","selective_carry"):
+        results.append(dict(strategy=rule,overall=carry_test(spot,perp,fund,begin,end,rule,.003),stress=carry_test(spot,perp,fund,begin,end,rule,.01),years={str(y):carry_test(spot,perp,fund,daynum(dt.date(y,1,1)),min(end,daynum(dt.date(y+1,1,1))),rule,.003) for y in (2024,2025,2026)},eligible_for_live=False))
+    result=dict(phase="BACKTEST_COMPLETE",results=results,approximate_marks=approximate,total_funding_events=total)
+    d.execute("INSERT OR REPLACE INTO qmeta VALUES('carry_v1',?)",(json.dumps(result),));d.commit();status.update(result)
+    return status
+
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -1376,16 +1530,20 @@ def quant_main():
         q=qstate(d)
         adaptive=adaptive_state(d,q)
         edge=edge_state(d,q)
+        carry_setup(d)
+        carry_ingest(d)
+        carry=carry_state(d)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-11"
+    old["version"]="quant-11.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
     old["quant_v9"]=q
     old["adaptive_v10"]=adaptive
     old["edge_v11"]=edge
+    old["carry_v11"]=carry
     write_status(old)
     print(json.dumps({"v9_phase":q["phase"],"bars":q["bars"],"complete":q["complete"]}),flush=True)
 
