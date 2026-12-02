@@ -1780,6 +1780,50 @@ def ody_forward(d,markets,ms):
             focus.append(dict(coin=m["coin"],strategy=rule,stale=m["stale"],candidates=[c for c in m["candidates"] if c["strategy"]==rule]))
     return dict(mode="MANUAL_EXPERIMENT",focus=focus,entries=entries,counts=counts,net_usd=round(net,4),model_risk_usd=5,approved=False,limitations="Research candidates only; actual orders manual. Forward model uses first full candle open after issue, not manual execution, and estimates costs.")
 
+
+# V12.4: rank public active perpetuals from the Upcomers catalog (2026-11-06).
+# Rank is by Hyperliquid 24h notional turnover, not global market cap.
+ODY_ALLOWED=set("ACE HEMI MELANIA MET PEOPLE AERO ALGO ASTER ATOM CASHCAT CHIP ETHFI FET FIL GRAM GRASS HBAR ICP INJ JTO KAITO LDO LIT MINA MON MORPHO OP PENDLE PENGU POL PURR PYTH RENDER RUNE SEI SPX STX TAO VIRTUAL VVV WIF WLFI XLM XMR ZRO ADA APT ARB AVAX BCH CRV DOT FARTCOIN JUP LTC NEAR ONDO PUMP TRUMP TRX WLD XPL ZEC kBONK kPEPE kSHIB AAVE BNB DOGE ENA HYPE LINK PAXG SUI UNI XRP SOL BTC ETH".split())
+ODY_EXTRA=("xyz:GOLD","xyz:XYZ100","xyz:SP500")
+ODY_META_NEXT=0.
+def ody_info(payload):
+    req=urllib.request.Request("https://api.hyperliquid.xyz/info",data=json.dumps(payload).encode(),headers={"Content-Type":"application/json","User-Agent":"OdysseyResearch/12.4"})
+    with urllib.request.urlopen(req,timeout=10) as res:return json.load(res)
+def ody_meta_rows(payload,allowed):
+    raw=ody_info(payload)
+    if not isinstance(raw,list) or len(raw)!=2 or len(raw[0]["universe"])!=len(raw[1]):raise ValueError("Invalid asset metadata")
+    out=[]
+    for a,c in zip(raw[0]["universe"],raw[1]):
+        name=a.get("name")
+        if name not in allowed or a.get("isDelisted"):continue
+        try:
+            v=float(c["dayNtlVlm"]);mid=float(c.get("midPx") or c["markPx"]);dec=int(a["szDecimals"])
+            if not math.isfinite(v) or not math.isfinite(mid) or v<0 or mid<=0 or not 0<=dec<=8:continue
+        except (ValueError,TypeError,KeyError):continue
+        out.append(dict(coin=name,volume24h=v,sz_decimals=dec))
+    return out
+def ody_universe(d,ms):
+    global ODY_META_NEXT
+    old=d.execute("SELECT v FROM qmeta WHERE k='ody_universe_v1'").fetchone()
+    u=json.loads(old[0]) if old else dict(assets=[dict(coin=c,volume24h=None,sz_decimals=3) for c in ODY_COINS],ranked_ms=None,error="Waiting for ranking")
+    if time.monotonic()<ODY_META_NEXT:return u
+    ODY_META_NEXT=time.monotonic()+3600
+    try:
+        ranked=sorted(ody_meta_rows({"type":"metaAndAssetCtxs"},ODY_ALLOWED),key=lambda a:(-a["volume24h"],a["coin"]))[:20]
+        if len(ranked)<20:raise ValueError("Fewer than 20 catalog crypto markets returned")
+        try:
+            extras=ody_meta_rows({"type":"metaAndAssetCtxs","dex":"xyz"},set(ODY_EXTRA))
+            missing=sorted(set(ODY_EXTRA)-{a["coin"] for a in extras})
+            err="Missing extra markets: "+", ".join(missing) if missing else None
+        except (HTTPError,URLError,TimeoutError,ValueError,OSError,KeyError,TypeError) as e:
+            extras=[a for a in u["assets"] if a["coin"] in ODY_EXTRA];err="Extra market metadata: "+str(e)[:100]
+        u=dict(assets=ranked+extras,ranked_ms=ms,error=err)
+        d.execute("INSERT OR REPLACE INTO qmeta VALUES('ody_universe_v1',?)",(json.dumps(u),));d.commit()
+        if err:ODY_META_NEXT=time.monotonic()+300
+    except (HTTPError,URLError,TimeoutError,ValueError,OSError,KeyError,TypeError) as e:
+        u["error"]=str(e)[:120];ODY_META_NEXT=time.monotonic()+300
+    return u
+
 def odyssey_state(d):
     global ODY_NEXT,ODY_TURN
     d.executescript("""
@@ -1787,42 +1831,72 @@ def odyssey_state(d):
     CREATE TABLE IF NOT EXISTS ody_status(coin TEXT PRIMARY KEY,body TEXT,error TEXT,attempt INTEGER);
     """)
     ms=int(time.time()*1000);end=ms-ms%ODY_STEP
+    u=ody_universe(d,ms)
+    assets=u["assets"];coins=[a["coin"] for a in assets]
     if time.monotonic()>=ODY_NEXT:
-        coin=ODY_COINS[ODY_TURN%len(ODY_COINS)];ODY_TURN+=1
-        ODY_NEXT=time.monotonic()+45
-        try:
-            last=d.execute("SELECT MAX(t) FROM ody_bars WHERE coin=?",(coin,)).fetchone()[0]
-            start=max(end-4500*ODY_STEP,last-4*ODY_STEP) if last else end-4500*ODY_STEP
-            data=ody_download(coin,start,ms)
-            closed=[r for r in data if r[1]+ODY_STEP<=ms]
-            if not closed:raise ValueError("No closed candles returned")
-            d.executemany("INSERT OR REPLACE INTO ody_bars VALUES(?,?,?,?,?,?,?)",closed)
-            d.execute("DELETE FROM ody_bars WHERE coin=? AND t<?",(coin,end-4500*ODY_STEP))
-            b=[]
-            for row in d.execute("SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t",(coin,)):
-                row=tuple(row)
-                if b and row[0]!=b[-1][0]+ODY_STEP:b=[]
-                b.append(row)
-            result=ody_analyze(b,coin,ms)
-            result["indicative_price"]=data[-1][5]
-            result["quote_ms"]=ms
-            d.execute("INSERT OR REPLACE INTO ody_status VALUES(?,?,NULL,?)",(coin,json.dumps(result),ms))
-            print(json.dumps({"odyssey_market":coin,"candles":len(b),"candidates":len(result["candidates"])}),flush=True)
-        except (HTTPError,URLError,TimeoutError,ValueError,OSError) as exc:
-            if isinstance(exc,HTTPError) and exc.code==429:ODY_NEXT=time.monotonic()+120
-            d.execute("INSERT OR IGNORE INTO ody_status VALUES(?,NULL,NULL,?)",(coin,ms))
-            d.execute("UPDATE ody_status SET error=?,attempt=? WHERE coin=?",(str(exc)[:160],ms,coin))
-        d.commit()
-    markets=[]
-    for coin in ODY_COINS:
-        row=d.execute("SELECT * FROM ody_status WHERE coin=?",(coin,)).fetchone()
+        # At most four requests per 30s cycle; oldest attempt first for fairness.
+        # Large initial snapshots are spread over cycles. Stop batch on throttling.
+        ODY_NEXT=time.monotonic()+20
+        attempts={r["coin"]:r["attempt"] for r in d.execute("SELECT coin,attempt FROM ody_status")}
+        for coin in sorted(coins,key=lambda c:(attempts.get(c,0),coins.index(c)))[:4]:
+            now=int(time.time()*1000);end=now-now%ODY_STEP
+            try:
+                last=d.execute("SELECT MAX(t) FROM ody_bars WHERE coin=?",(coin,)).fetchone()[0]
+                start=max(end-4500*ODY_STEP,last-4*ODY_STEP) if last else end-4500*ODY_STEP
+                data=ody_download(coin,start,now)
+                closed=[r for r in data if r[1]+ODY_STEP<=now]
+                if not closed:raise ValueError("No closed candles returned")
+                d.executemany("INSERT OR REPLACE INTO ody_bars VALUES(?,?,?,?,?,?,?)",closed)
+                d.execute("DELETE FROM ody_bars WHERE coin=? AND t<?",(coin,end-4500*ODY_STEP))
+                previous=d.execute("SELECT body FROM ody_status WHERE coin=?",(coin,)).fetchone()
+                result=json.loads(previous[0]) if previous and previous[0] else None
+                if not result or result.get("close_ms")!=closed[-1][1]+ODY_STEP or result.get("scanner_version")!=124:
+                    b=[]
+                    for row in d.execute("SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t",(coin,)):
+                        row=tuple(row)
+                        if b and row[0]!=b[-1][0]+ODY_STEP:b=[]
+                        b.append(row)
+                    result=ody_analyze(b,coin,now);result["scanner_version"]=124
+                result["indicative_price"]=data[-1][5];result["quote_ms"]=now
+                d.execute("INSERT OR REPLACE INTO ody_status VALUES(?,?,NULL,?)",(coin,json.dumps(result),now))
+                print(json.dumps({"odyssey_market":coin,"candles":result["candles"],"candidates":len(result["candidates"])}),flush=True)
+            except (HTTPError,URLError,TimeoutError,ValueError,OSError) as exc:
+                d.execute("INSERT OR IGNORE INTO ody_status VALUES(?,NULL,NULL,?)",(coin,now))
+                d.execute("UPDATE ody_status SET error=?,attempt=? WHERE coin=?",(str(exc)[:160],now,coin))
+                if isinstance(exc,HTTPError) and exc.code==429:
+                    ODY_NEXT=time.monotonic()+120;d.commit();break
+            d.commit()
+    ms=int(time.time()*1000)
+    markets=[];setups=[];eligible=0
+    ranked_fresh=bool(u.get("ranked_ms")) and ms-u["ranked_ms"]<7200000
+    for a in assets:
+        coin=a["coin"];row=d.execute("SELECT * FROM ody_status WHERE coin=?",(coin,)).fetchone()
         item=json.loads(row["body"]) if row and row["body"] else dict(coin=coin,status="WAITING",models=[],candidates=[],candles=0)
         item["error"]=row["error"] if row else None
         item["stale"]=not item.get("quote_ms") or ms-item["quote_ms"]>240000 or bool(item["error"]) or not item.get("close_ms") or ms-item["close_ms"]>ODY_STEP+240000
-        # Expired observations are never presented as current setups.
         item["candidates"]=[x for x in item["candidates"] if not item["stale"] and x["expires_ms"]>ms]
+        item.update(a);item["label"]=coin.split(":")[-1]
+        models={m["strategy"]:m for m in item["models"]}
+        # Exploratory screen only, not a validated edge. Previously selected
+        # BTC/SOL models retain their separate prospective experiment.
+        screen={r for r,m in models.items() if m["train"]["trades"]>=10 and m["test"]["trades"]>=10 and m["train"]["net_r"]>0 and m["test"]["net_r"]>0 and (m["test"]["pf"] or 0)>=1.3 and m["stress"]["net_r"]>0}
+        if ODY_FOCUS.get(coin) in models:screen.add(ODY_FOCUS[coin])
+        item["screened_models"]=sorted(screen);eligible+=len(screen)
+        if ranked_fresh and not item["stale"]:
+            for c in item["candidates"]:
+                if c["strategy"] not in screen:continue
+                risk=abs(c["reference"]-c["stop"])
+                if risk<=0 or abs(item["indicative_price"]-c["reference"])>.25*risk:continue
+                model=models[c["strategy"]]
+                setups.append(dict(c,coin=coin,label=item["label"],sz_decimals=a["sz_decimals"],test_trades=model["test"]["trades"],test_pf=model["test"]["pf"],test_r=model["test"]["net_r"],stress_r=model["stress"]["net_r"],approved=False))
         markets.append(item)
-    return dict(mode="RESEARCH_ONLY",markets=markets,forward=ody_forward(d,markets,ms),updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Rolling 15-minute history, not independent validation; next-open model fills, conservative stop-first, estimated costs. No challenge account connection or actual quotes.")
+    # One setup per market, do not imply simultaneous portfolio allocation.
+    setups.sort(key=lambda c:(-c["stress_r"],-c["test_trades"],c["coin"],c["strategy"]))
+    unique=[];seen=set()
+    for c in setups:
+        if c["coin"] in seen:continue
+        seen.add(c["coin"]);unique.append(c)
+    return dict(mode="RESEARCH_ONLY",markets=markets,forward=ody_forward(d,markets,ms),scanner=dict(assets=len(assets),crypto_count=sum(":" not in c for c in coins),extra_count=sum(":" in c for c in coins),ranked_ms=u.get("ranked_ms"),rank_error=u.get("error"),rank_fresh=ranked_fresh,screened_models=eligible,ready=sum(not m["stale"] and m["status"]=="RESEARCH" for m in markets),setups=unique,ranking="24h Hyperliquid notional turnover, Upcomers catalog intersection"),updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Exploratory rolling history and multiple comparisons; no independent validation or account access. Catalog availability and fills must be checked in trust.trade.")
 
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
@@ -1844,7 +1918,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-12.2"
+    old["version"]="quant-12.4"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
