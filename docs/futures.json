@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-02T12:59:40Z",
+ "updated": "2026-12-02T13:03:54Z",
  "started": "2026-11-12T19:50:01Z",
  "config": {
   "start": 300.0,
@@ -54,9 +54,9 @@
   }
  },
  "summary": {
-  "equity": 307.44,
-  "pnl": 7.44,
-  "ret": 0.0248,
+  "equity": 307.4,
+  "pnl": 7.4,
+  "ret": 0.0247,
   "max_dd": -0.161,
   "trades": 2,
   "wins": 1,
@@ -66,7 +66,7 @@
   "avg_loss": 4.77,
   "fees": 0.37,
   "funding": 0.36,
-  "gross": 58.61,
+  "gross": 58.65,
   "leverage": 0.19,
   "open": 1,
   "liquidated": null
@@ -77,15 +77,15 @@
    "side": "short",
    "qty": 200.0,
    "entry": 0.297110566,
-   "mark": 0.29306,
+   "mark": 0.29327499999999995,
    "stop": 0.2965634795070341,
    "since": "2026-11-29T11:01:34Z",
-   "notional": 58.61,
+   "notional": 58.65,
    "margin": 5.94,
-   "pnl": 2.67,
+   "pnl": 2.63,
    "partial": true,
    "target": null,
-   "risk": 0.7,
+   "risk": 0.66,
    "reason": "Schluss 0.29723 unter dem 960-h-Tief 0.2981"
   }
  ],
@@ -1715,152 +1715,152 @@
    "eq": 307.31
   },
   {
-   "ts": "2026-12-02T12:59:40Z",
-   "eq": 307.44
+   "ts": "2026-12-02T13:03:54Z",
+   "eq": 307.4
   }
  ],
  "watch": [
   {
    "coin": "XBT",
-   "close": 60008.0,
+   "close": 60004.5,
    "high": 82018.0,
    "low": 55089.9,
-   "atr": 499.49637384942685,
+   "atr": 498.75915927442327,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "ETH",
-   "close": 1680.85,
+   "close": 1683.28,
    "high": 2450.92,
    "low": 1536.72,
-   "atr": 16.090542292814558,
+   "atr": 16.150985644045136,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "SOL",
-   "close": 72.539,
+   "close": 72.377,
    "high": 105.198,
    "low": 64.816,
-   "atr": 0.6946093051237469,
+   "atr": 0.6990003696140875,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "XRP",
-   "close": 0.94218,
+   "close": 0.93995,
    "high": 1.34408,
    "low": 0.85932,
-   "atr": 0.00837138800155825,
+   "atr": 0.008402560937009518,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "DOGE",
-   "close": 0.05915,
+   "close": 0.05914,
    "high": 0.08145,
    "low": 0.05074,
-   "atr": 0.0005568023964309182,
+   "atr": 0.0005631579637028579,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "BNB",
-   "close": 565.33,
+   "close": 564.08,
    "high": 762.26,
    "low": 503.21,
-   "atr": 4.090551585455455,
+   "atr": 4.08589283923031,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "ADA",
-   "close": 0.14879,
+   "close": 0.14891,
    "high": 0.21865,
    "low": 0.13324,
-   "atr": 0.0015147653444346277,
+   "atr": 0.001521033437335888,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "LINK",
-   "close": 8.985,
-   "high": 12.114,
+   "close": 8.972,
+   "high": 12.112,
    "low": 7.97,
-   "atr": 0.09064471115823983,
+   "atr": 0.09089864937324443,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "AVAX",
-   "close": 6.514,
-   "high": 9.214,
+   "close": 6.52,
+   "high": 9.196,
    "low": 6.01,
-   "atr": 0.06375662279635495,
+   "atr": 0.06392351161762787,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "LTC",
-   "close": 42.42,
+   "close": 42.54,
    "high": 59.82,
    "low": 37.3,
-   "atr": 0.398818197194203,
+   "atr": 0.40026731188333553,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "BCH",
-   "close": 212.28,
+   "close": 213.76,
    "high": 304.69,
    "low": 179.77,
-   "atr": 2.119720833922852,
+   "atr": 2.133282905931725,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "DOT",
-   "close": 0.6658,
+   "close": 0.6662,
    "high": 1.1941,
    "low": 0.6144,
-   "atr": 0.006914017527097168,
+   "atr": 0.006936014789445331,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "NEAR",
-   "close": 3.128,
+   "close": 3.123,
    "high": 4.986,
    "low": 2.543,
-   "atr": 0.0488870483887366,
+   "atr": 0.04873240002038194,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "AAVE",
-   "close": 97.16,
-   "high": 148.5,
+   "close": 97.43,
+   "high": 148.45,
    "low": 88.95,
-   "atr": 1.1170385095553168,
+   "atr": 1.108582176814617,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "UNI",
-   "close": 4.891,
+   "close": 4.922,
    "high": 7.818,
    "low": 4.185,
-   "atr": 0.06316144955787197,
+   "atr": 0.06342887326832942,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "TRX",
-   "close": 0.29402,
+   "close": 0.29322,
    "high": 0.36638,
    "low": 0.28501,
-   "atr": 0.0010823912760031962,
+   "atr": 0.0010847664507351099,
    "held": true,
    "blocked": 0
   }
