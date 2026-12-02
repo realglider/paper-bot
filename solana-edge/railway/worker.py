@@ -1701,6 +1701,91 @@ def ody_challenge(b,rows,fee):
     if state=="INCOMPLETE" and balance<=4700:state="INTERNAL_STOP"
     return dict(status=state,end_usd=round(balance,2),net_usd=round(balance-5000,2),trades=n,skips=skips,qualified_days=qualified,max_drawdown_usd=round(max_dd,2),worst_day_loss_usd=round(worst_day,2))
 
+
+# V13: research-only risk/leverage scenarios. No change to execution or 5 USD alerts.
+import random
+R13_BUDGETS=(5.,25.,37.5,50.)
+R13_MAINT=.01 # illustrative maintenance margin, NOT trust.trade terms
+R13_BUFFER=.02
+def risk13_leverage(entry,stop,order):
+    if min(entry,stop,order)<=0:return None
+    distance=abs(entry-stop)/entry
+    ceiling=min(20,int(1/(distance+R13_MAINT+R13_BUFFER)))
+    needed=max(1,math.ceil(order/1000))
+    if needed>ceiling:return None
+    # Smallest integer leverage that uses at most $1,000 model margin.
+    lev=needed
+    return dict(leverage=lev,margin_usd=order/lev,proxy_liquidation_distance=max(0.,1/lev-R13_MAINT),max_model_leverage=ceiling)
+def risk13_days(b,rows,fee,split):
+    first=b[split][0]//86400000;last=b[-1][0]//86400000
+    days=[[] for _ in range(last-first+1)]
+    for _,_,_,side,reason,j,k,e,risk,exitp in rows:
+        stop=e-side*risk
+        if min(e,stop,exitp)<=0 or risk<=0:continue
+        loss=risk+fee*(e+stop)+ODY_CARRY*e
+        net=side*(exitp-e)-fee*(e+exitp)-ODY_CARRY*e
+        # On exit bar, stop-first assumption. Intrabar adverse before TP
+        # is deliberately conservative; cap at the stop if the target won.
+        worst=0.
+        for z in range(j,k+1):
+            adverse=b[z][3] if side>0 else b[z][2]
+            if z==k and reason=="stop":adverse=exitp
+            mark=side*(adverse-e)-fee*(e+adverse)-ODY_CARRY*e
+            worst=min(worst,mark)
+        idx=b[j][0]//86400000-first
+        if 0<=idx<len(days):days[idx].append((e,stop,loss,net,worst))
+    return days
+def risk13_replay(days,budget):
+    balance=peak=5000.;dd=worst_day=margin_max=0.;n=qualified=skips=0
+    state="INCOMPLETE";duration=0
+    for day in days:
+        duration+=1;ref=balance
+        for e,stop,loss,net,worst in day:
+            if balance>=5350 and qualified>=2:state="MODEL_TARGET";break
+            if balance<=4700:state="INTERNAL_STOP";break
+            available=min(budget,75+balance-ref,balance-4700)
+            if available<=0:skips+=1;break
+            ceiling=max(0,min(20,int(1/(abs(e-stop)/e+R13_MAINT+R13_BUFFER))))
+            # Notional max 2x starting equity; margin max $1000.
+            qty=min(available/loss,10000/e,1000*ceiling/e)
+            if qty*e<10:skips+=1;continue
+            leverage=risk13_leverage(e,stop,qty*e)
+            if not leverage:skips+=1;continue
+            margin_max=max(margin_max,leverage["margin_usd"])
+            n+=1;mark=balance+qty*worst
+            dd=max(dd,peak-mark);worst_day=max(worst_day,ref-mark)
+            balance+=qty*net;peak=max(peak,balance);dd=max(dd,peak-balance)
+            if mark<=4500 or mark<=ref-200:state="MODEL_BREACH";break
+            if mark<=4700:state="INTERNAL_STOP";break
+            if mark<=ref-75:break
+        if balance-ref>=25:qualified+=1
+        if state!="INCOMPLETE":break
+        if balance>=5350 and qualified>=2:state="MODEL_TARGET";break
+    return dict(status=state,end_usd=round(balance,2),net_usd=round(balance-5000,2),trades=n,skips=skips,days=duration,qualifying_days=qualified,max_drawdown_usd=round(dd,2),worst_day_loss_usd=round(worst_day,2),max_margin_usd=round(margin_max,2))
+def risk13_model(b,split,rows,stress_rows,seed,eligible):
+    days=risk13_days(b,rows,ODY_FEE,split);stress=risk13_days(b,stress_rows,.0025,split)
+    # Conditional resampling, NOT a calibrated probability. Sample whole
+    # consecutive three-day blocks incl. no-trade days. Day of entry accounting.
+    paths=[]
+    if eligible and len(rows)>=20 and len(days)>=10:
+        rng=random.Random(seed)
+        for _ in range(200):
+            sample=[]
+            while len(sample)<60:
+                i=rng.randrange(max(1,len(days)-2))
+                sample.extend(days[i:i+3])
+            paths.append(sample[:60])
+    out=[]
+    for budget in R13_BUDGETS:
+        replay=risk13_replay(days,budget);stressed=risk13_replay(stress,budget)
+        simulated=None
+        if paths:
+            results=[risk13_replay(p,budget) for p in paths]
+            counts={k:sum(r["status"]==k for r in results) for k in ("MODEL_TARGET","MODEL_BREACH","INTERNAL_STOP","INCOMPLETE")}
+            simulated=dict(paths=len(paths),days=60,target_pct=round(100*counts["MODEL_TARGET"]/len(paths),1),breach_pct=round(100*counts["MODEL_BREACH"]/len(paths),1),internal_stop_pct=round(100*counts["INTERNAL_STOP"]/len(paths),1),incomplete_pct=round(100*counts["INCOMPLETE"]/len(paths),1))
+        out.append(dict(risk_usd=budget,replay=replay,stress=stressed,resampling=simulated))
+    return out
+
 def ody_analyze(b,coin,ts):
     # b has only closed candles, latest contiguous segment.
     if len(b)<400:return dict(coin=coin,status="INSUFFICIENT_HISTORY",candles=len(b),models=[],candidates=[])
@@ -1710,10 +1795,12 @@ def ody_analyze(b,coin,ts):
         test_rows=ody_test(b,fs,rule,split,len(b),ODY_FEE)
         test=ody_metrics(test_rows)
         challenge=ody_challenge(b,test_rows,ODY_FEE)
-        stress=ody_metrics(ody_test(b,fs,rule,split,len(b),.0025))
+        stress_rows=ody_test(b,fs,rule,split,len(b),.0025)
+        stress=ody_metrics(stress_rows)
+        risk13=risk13_model(b,split,test_rows,stress_rows,coin+rule+str(b[-1][0]),test["trades"]>=20 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.3 and stress["net_r"]>0)
         # Research only; current rotating history is not independent validation.
         review=(test["trades"]>=50 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.5 and stress["net_r"]>0)
-        models.append(dict(strategy=rule,train=train,test=test,stress=stress,challenge=challenge,hold_minutes=ody_holding(rule)*15,review_candidate=review,approved=False))
+        models.append(dict(strategy=rule,train=train,test=test,stress=stress,challenge=challenge,risk13=risk13,hold_minutes=ody_holding(rule)*15,review_candidate=review,approved=False))
         hit=ody_signal(b,fs,len(b)-1,rule)
         if hit:
             sign,risk=hit;ref=b[-1][4];close=b[-1][0]+ODY_STEP
@@ -1850,13 +1937,13 @@ def odyssey_state(d):
                 d.execute("DELETE FROM ody_bars WHERE coin=? AND t<?",(coin,end-4500*ODY_STEP))
                 previous=d.execute("SELECT body FROM ody_status WHERE coin=?",(coin,)).fetchone()
                 result=json.loads(previous[0]) if previous and previous[0] else None
-                if not result or result.get("close_ms")!=closed[-1][1]+ODY_STEP or result.get("scanner_version")!=124:
+                if not result or result.get("close_ms")!=closed[-1][1]+ODY_STEP or result.get("scanner_version")!=130:
                     b=[]
                     for row in d.execute("SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t",(coin,)):
                         row=tuple(row)
                         if b and row[0]!=b[-1][0]+ODY_STEP:b=[]
                         b.append(row)
-                    result=ody_analyze(b,coin,now);result["scanner_version"]=124
+                    result=ody_analyze(b,coin,now);result["scanner_version"]=130
                 result["indicative_price"]=data[-1][5];result["quote_ms"]=now
                 d.execute("INSERT OR REPLACE INTO ody_status VALUES(?,?,NULL,?)",(coin,json.dumps(result),now))
                 print(json.dumps({"odyssey_market":coin,"candles":result["candles"],"candidates":len(result["candidates"])}),flush=True)
@@ -1945,6 +2032,8 @@ def tg_message(c,z):
         return f"{x:,.{n}f}".replace(",","_").replace(".",",").replace("_",".")
     label=c.get("label",c["coin"]);name=TG_NAMES.get(c["strategy"],c["strategy"])
     expires=dt.datetime.fromtimestamp(c["expires_ms"]/1000,dt.timezone.utc).strftime("%H:%M UTC")
+    leverage=risk13_leverage(z["entry"],z["stop"],z["order"])
+    margin_line=("Modellhebel: "+str(leverage["leverage"])+"x | Margin: "+fmt(leverage["margin_usd"],2)+" $") if leverage else "Hebel/Margin: nicht modellierbar"
     return "\n".join([
         "ODYSSEY QUANT | Experimentelles Setup",
         "",
@@ -1954,6 +2043,7 @@ def tg_message(c,z):
         "SL: "+fmt(z["stop"],z["n"])+" $",
         "Menge: "+fmt(z["qty"],z["dec"])+" "+label,
         "Orderwert: "+fmt(z["order"],2)+" $",
+        margin_line,
         "Modellrisiko: "+fmt(z["loss"],2)+" $",
         "Modellgewinn am Ziel: "+fmt(z["profit"],2)+" $",
         "",
@@ -2066,11 +2156,12 @@ def quant_main():
         carry_ingest(d)
         carry=carry_state(d)
         odyssey=odyssey_state(d)
+        odyssey["risk13"]=dict(mode="RESEARCH_ONLY",budgets=list(R13_BUDGETS),max_leverage=20,margin_cap_usd=1000,notional_cap_usd=10000,live_alert_risk_usd=5,assumptions="Isolated single-model replay, UTC entry-day accounting, 75 USD internal daily and 300 USD total loss limits, 25 USD qualifying day assumption; leverage and liquidation distance are illustrative, not platform rules. No quantity/tick rounding in replay; no portfolio exposure or actual account access. Resampling is conditional on selected historical data, not a forecast.")
         odyssey["telegram"]=telegram_state(d,odyssey)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-12.5.1"
+    old["version"]="quant-13.0"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
