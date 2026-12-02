@@ -1982,6 +1982,11 @@ def telegram_state(d,odyssey):
     status["state"]="PAIRED" if status["paired"] else "WAITING_FOR_PAIR"
     counts=dict(d.execute("SELECT state,COUNT(*) FROM tg_outbox_v1 WHERE k=? GROUP BY state",(ident,)).fetchall())
     status["sent"]=counts.get("SENT",0);status["failed"]=counts.get("FAILED",0)+counts.get("ATTEMPTED",0)
+    d.execute("CREATE TABLE IF NOT EXISTS tg_manual_test_v1(id TEXT PRIMARY KEY,state TEXT,attempt INTEGER)")
+    test_id="manual-test-20261202-01"
+    test_row=d.execute("SELECT state FROM tg_manual_test_v1 WHERE id=?",(test_id,)).fetchone()
+    status["test"]=test_row[0] if test_row else "PENDING"
+    d.commit()
     if time.monotonic()<TG_NEXT:return status
     TG_NEXT=time.monotonic()+25
     try:
@@ -2003,6 +2008,21 @@ def telegram_state(d,odyssey):
             # Acknowledgement is marked before sending to avoid repeats after timeout.
             d.execute("UPDATE tg_pair_v1 SET confirmed=1 WHERE k=?",(ident,));d.commit()
             tg_call(token,"sendMessage",dict(chat_id=chat,text="✅ Odyssey Quant verbunden. Du erhältst neue experimentelle Setups aus dem Scanner. Kein automatischer Handel.\nhttps://solana-edge-mobile.vercel.app",link_preview_options={"is_disabled":True}))
+            return status
+        if not test_row:
+            d.execute("INSERT INTO tg_manual_test_v1 VALUES(?,'ATTEMPTED',?)",(test_id,int(time.time()*1000)));d.commit()
+            status["test"]="ATTEMPTED"
+            try:
+                # A fictitious example only: never put it in the actual signal list.
+                sample=dict(coin="TEST",label="TEST-COIN",side="LONG",strategy="utc_opening_range",reference=100.,stop=99.,target=102.5,sz_decimals=3,expires_ms=int(time.time()*1000)+900000)
+                z=tg_size(sample)
+                if z is None:raise RuntimeError("Test sizing failed")
+                message="🧪 TESTSIGNAL – NICHT HANDELN\nFiktive Preise und fiktives Instrument. Nur Versandtest.\n\n"+tg_message(sample,z)
+                tg_call(token,"sendMessage",dict(chat_id=chat,text=message,link_preview_options={"is_disabled":True}))
+                status["test"]="SENT"
+            except RuntimeError:
+                status["test"]="FAILED"
+            d.execute("UPDATE tg_manual_test_v1 SET state=? WHERE id=?",(status["test"],test_id));d.commit()
             return status
         scanner=odyssey.get("scanner",{})
         if not scanner.get("rank_fresh"):return status
@@ -2050,7 +2070,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-12.5"
+    old["version"]="quant-12.5.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
