@@ -1887,7 +1887,7 @@ def ody_meta_rows(payload,allowed):
             v=float(c["dayNtlVlm"]);mid=float(c.get("midPx") or c["markPx"]);dec=int(a["szDecimals"])
             if not math.isfinite(v) or not math.isfinite(mid) or v<0 or mid<=0 or not 0<=dec<=8:continue
         except (ValueError,TypeError,KeyError):continue
-        out.append(dict(coin=name,volume24h=v,sz_decimals=dec))
+        out.append(dict(coin=name,volume24h=v,sz_decimals=dec,source_max_leverage=max(1,min(20,int(a.get("maxLeverage") or 1)))))
     return out
 def ody_universe(d,ms):
     global ODY_META_NEXT
@@ -2006,6 +2006,10 @@ def tg_call(token,method,payload):
         raise RuntimeError("Telegram HTTP "+str(exc.code)) from None
     except (URLError,TimeoutError,OSError,ValueError):
         raise RuntimeError("Telegram request failed") from None
+ALERT_RISK_USD=37.5
+ALERT_MARGIN_CAP=1000.
+ALERT_MARGIN_TARGET=500.
+ALERT_NOTIONAL_CAP=10000.
 def tg_size(c):
     try:
         ref,sl,tp=map(float,(c["reference"],c["stop"],c["target"]))
@@ -2022,20 +2026,26 @@ def tg_size(c):
         gain=side*(target-entry)-ODY_FEE*(entry+target)-ODY_CARRY*entry
         dec=max(0,min(8,int(c["sz_decimals"])))
         qs=10**dec
-        qty=math.floor(min(5/loss,1000/entry)*qs)/qs
+        # User-selected experimental risk profile. Source cap is only a
+        # public-market proxy; live trust.trade leverage must be checked.
+        cap=min(20,max(1,int(c.get("source_max_leverage") or 1)),int(1/(abs(entry-stop)/entry+R13_MAINT+R13_BUFFER)))
+        if cap<1:return None
+        qty=math.floor(min(ALERT_RISK_USD/loss,ALERT_NOTIONAL_CAP/entry,ALERT_MARGIN_CAP*cap/entry)*qs)/qs
         order=qty*entry
         if qty<=0 or order<10 or gain<=0:return None
-        return dict(entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec)
+        lev=min(cap,max(1,math.ceil(order/ALERT_MARGIN_TARGET)))
+        margin=order/lev
+        if margin>ALERT_MARGIN_CAP+1e-8:return None
+        return dict(entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec,leverage=lev,margin_usd=margin,margin_pct=100*margin/5000,net_rr=gain/loss,source_max_leverage=cap,risk_budget_usd=ALERT_RISK_USD)
     except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):return None
 def tg_message(c,z):
     def fmt(x,n):
         return f"{x:,.{n}f}".replace(",","_").replace(".",",").replace("_",".")
     label=c.get("label",c["coin"]);name=TG_NAMES.get(c["strategy"],c["strategy"])
     expires=dt.datetime.fromtimestamp(c["expires_ms"]/1000,dt.timezone.utc).strftime("%H:%M UTC")
-    leverage=risk13_leverage(z["entry"],z["stop"],z["order"])
-    margin_line=("Modellhebel: "+str(leverage["leverage"])+"x | Margin: "+fmt(leverage["margin_usd"],2)+" $") if leverage else "Hebel/Margin: nicht modellierbar"
+    margin_line="Modellhebel: "+str(z["leverage"])+"x | Margin: "+fmt(z["margin_usd"],2)+" $ ("+fmt(z["margin_pct"],2)+" %)"
     return "\n".join([
-        "ODYSSEY QUANT | Experimentelles Setup",
+        "ODYSSEY QUANT V13.1 | Challenge-Experiment",
         "",
         ("🟢 LONG" if c["side"]=="LONG" else "🔴 SHORT")+" "+label+" | "+fmt(z["pct"],3)+" %",
         "Entry: "+fmt(z["entry"],z["n"])+" $",
@@ -2046,9 +2056,10 @@ def tg_message(c,z):
         margin_line,
         "Modellrisiko: "+fmt(z["loss"],2)+" $",
         "Modellgewinn am Ziel: "+fmt(z["profit"],2)+" $",
+        "Netto-CRV: "+fmt(z["net_rr"],2)+":1",
         "",
         name+" | Gültig bis "+expires,
-        "Nicht unabhängig validiert. Kein Kontozugriff; Kurs, Menge und Verlustlimits im Terminal prüfen. Prozent = Orderwert / 5.000 $, kein Hebel.",
+        "Experimentell, nicht validiert. Kein Kontozugriff. Hebel, Menge, Kurs, freie Margin und Verlustlimits im Terminal prüfen; Einzelsetup, kein gemeinsames Portfolio-Budget. Prozent = Orderwert / 5.000 $.",
         "https://solana-edge-mobile.vercel.app",
         "https://trade.upcomers.com"
     ])
@@ -2121,7 +2132,7 @@ def telegram_state(d,odyssey):
             ms=int(time.time()*1000);m=markets.get(c["coin"],{})
             if c["expires_ms"]<=ms or m.get("stale",True) or ms-m.get("quote_ms",0)>240000:continue
             if abs(m.get("indicative_price",0)-c["reference"])>.25*abs(c["reference"]-c["stop"]):continue
-            z=tg_size(c)
+            z=c.get("sizing")
             if not z:continue
             if d.execute("SELECT 1 FROM tg_outbox_v1 WHERE k=? AND id=?",(ident,c["id"])).fetchone():continue
             # At-most-once delivery attempt; uncertain delivery is not retried.
@@ -2156,12 +2167,24 @@ def quant_main():
         carry_ingest(d)
         carry=carry_state(d)
         odyssey=odyssey_state(d)
-        odyssey["risk13"]=dict(mode="RESEARCH_ONLY",budgets=list(R13_BUDGETS),max_leverage=20,margin_cap_usd=1000,notional_cap_usd=10000,live_alert_risk_usd=5,assumptions="Isolated single-model replay, UTC entry-day accounting, 75 USD internal daily and 300 USD total loss limits, 25 USD qualifying day assumption; leverage and liquidation distance are illustrative, not platform rules. No quantity/tick rounding in replay; no portfolio exposure or actual account access. Resampling is conditional on selected historical data, not a forecast.")
+        odyssey["risk13"]=dict(mode="RESEARCH_ONLY",budgets=list(R13_BUDGETS),max_leverage=20,margin_cap_usd=1000,notional_cap_usd=10000,live_alert_risk_usd=ALERT_RISK_USD,assumptions="Isolated single-model replay, UTC entry-day accounting, 75 USD internal daily and 300 USD total loss limits, 25 USD qualifying day assumption; leverage and liquidation distance are illustrative, not platform rules. No quantity/tick rounding in replay; no portfolio exposure or actual account access. Resampling is conditional on selected historical data, not a forecast.")
+        # One canonical size for web and Telegram. Do not send larger
+        # alerts for models that failed the original cost stress screen.
+        by_coin={m["coin"]:m for m in odyssey["markets"]}
+        setups=[]
+        for c in odyssey["scanner"]["setups"]:
+            if c["stress_r"]<=0 or c["test_r"]<=0:continue
+            c["source_max_leverage"]=by_coin.get(c["coin"],{}).get("source_max_leverage",1)
+            z=tg_size(c)
+            if z is None:continue
+            c["sizing"]=z;setups.append(c)
+        odyssey["scanner"]["setups"]=setups
+        odyssey["alert_profile"]=dict(mode="EXPERIMENTAL_MANUAL",risk_budget_usd=ALERT_RISK_USD,reference_capital_usd=5000,max_leverage=20,margin_cap_usd=ALERT_MARGIN_CAP,margin_target_usd=ALERT_MARGIN_TARGET,notional_cap_usd=ALERT_NOTIONAL_CAP,automatic_orders=False,sizing_example=tg_size(dict(reference=100.,stop=99.,target=102.5,side="LONG",sz_decimals=3,source_max_leverage=20)))
         odyssey["telegram"]=telegram_state(d,odyssey)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-13.0"
+    old["version"]="quant-13.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
