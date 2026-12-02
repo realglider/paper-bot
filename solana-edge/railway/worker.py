@@ -1522,7 +1522,7 @@ def carry_state(d):
 # No exchange account credentials, no orders, no private account data.
 ODY_COINS=("BTC","ETH","SOL")
 ODY_STEP=900000
-ODY_RULES=("trend_break","recovery")
+ODY_RULES=("trend_break","recovery","efficiency_pullback","failed_breakout","compression_release","utc_opening_range")
 ODY_FEE=.0010  # assumed fee + spread/slippage per side, not account-specific
 ODY_CARRY=.0002 # conservative estimated round-trip funding allowance
 ODY_NEXT=0.
@@ -1571,26 +1571,68 @@ def ody_signal(b,fs,i,rule):
     if rule=="trend_break":
         if f["fast"]>f["slow"] and c>f["top"] and f["vol"]>=1.3:sign=1
         elif f["fast"]<f["slow"] and c<f["bottom"] and f["vol"]>=1.3:sign=-1
-    else:
+    elif rule=="recovery":
         if abs(f["fast"]/f["slow"]-1)>.012:return None
         if f["prev_z"]<-1.7 and f["z"]>f["prev_z"] and c>o and f["vol"]>=1:sign=1
         elif f["prev_z"]>1.7 and f["z"]<f["prev_z"] and c<o and f["vol"]>=1:sign=-1
+    elif rule=="efficiency_pullback":
+        # Kaufman-style directional efficiency over 4 hours, but no parameter search.
+        closes=[r[4] for r in b[i-16:i+1]]
+        change=closes[-1]-closes[0]
+        travel=sum(abs(y-x) for x,y in zip(closes,closes[1:]))
+        efficiency=abs(change)/travel if travel>0 else 0
+        if efficiency>=.45 and f["vol"]>=.8:
+            if change>0 and f["fast"]>f["slow"] and b[i-1][4]<b[i-3][4] and c>b[i-1][2]:sign=1
+            elif change<0 and f["fast"]<f["slow"] and b[i-1][4]>b[i-3][4] and c<b[i-1][3]:sign=-1
+    elif rule=="failed_breakout":
+        # An excursion outside the preceding 8h range which fails by the close.
+        top=max(x[2] for x in b[i-32:i]);bottom=min(x[3] for x in b[i-32:i])
+        if f["vol"]>=1.4 and h>l:
+            if l<bottom-.15*a and c>bottom and c-o>0 and (min(o,c)-l)/(h-l)>=.4:sign=1
+            elif h>top+.15*a and c<top and c-o<0 and (h-max(o,c))/(h-l)>=.4:sign=-1
+    elif rule=="compression_release":
+        # Compare disjoint recent and earlier realized log-return volatility.
+        recent=[math.log(b[k][4]/b[k-1][4]) for k in range(i-8,i)]
+        prior=[math.log(b[k][4]/b[k-1][4]) for k in range(i-56,i-8)]
+        vr=statistics.pstdev(recent);vp=statistics.pstdev(prior)
+        top=max(x[2] for x in b[i-12:i]);bottom=min(x[3] for x in b[i-12:i])
+        if vp>0 and vr/vp<=.65 and f["vol"]>=1.25:
+            if c>top and c>o:sign=1
+            elif c<bottom and c<o:sign=-1
+    elif rule=="utc_opening_range":
+        # First 2 UTC hours define range. Test first fresh crossings until 12 UTC.
+        day=t-t%86400000
+        elapsed=t-day
+        if 7200000<=elapsed<43200000:
+            opening=[x for x in b[max(0,i-48):i] if day<=x[0]<day+7200000]
+            if len(opening)==8 and f["vol"]>=1.15:
+                top=max(x[2] for x in opening);bottom=min(x[3] for x in opening)
+                if .003<=(top-bottom)/c<=.05:
+                    if b[i-1][4]<=top<c and f["fast"]>f["slow"]:sign=1
+                    elif b[i-1][4]>=bottom>c and f["fast"]<f["slow"]:sign=-1
     if not sign:return None
-    risk=max(1.7*a,.003*c)
+    risk=max(1.7*a,.003*c) if rule in ("trend_break","recovery") else max(2.2*a,.006*c)
     if risk/c>.035:return None
     return sign,risk
 
+def ody_holding(rule):
+    return 8 if rule in ("trend_break","recovery") else (16 if rule=="failed_breakout" else 24)
+
+def ody_reward(rule):
+    return 2.0 if rule in ("efficiency_pullback","failed_breakout") else 2.5
+
 def ody_test(b,fs,rule,begin,end,fee):
     rows=[];i=max(100,begin)
-    while i<end-10:
+    hold=ody_holding(rule);reward=ody_reward(rule)
+    while i<end-hold-2:
         signal=ody_signal(b,fs,i,rule)
         if not signal:i+=1;continue
         side,risk=signal;j=i+1;entry=b[j][1]
         # Signal at candle close, entry next open; skip material price gaps.
         if abs(entry-b[i][4])>.5*risk:i+=1;continue
-        stop=entry-side*risk;target=entry+side*2.5*risk
+        stop=entry-side*risk;target=entry+side*reward*risk
         exitp=None;reason="timeout"
-        for k in range(j,min(j+8,end)):
+        for k in range(j,min(j+hold,end)):
             _,o,h,l,c,v=b[k]
             if (side>0 and l<=stop) or (side<0 and h>=stop):
                 exitp=min(o,stop) if side>0 else max(o,stop);reason="stop";break
@@ -1598,7 +1640,7 @@ def ody_test(b,fs,rule,begin,end,fee):
                 exitp=target;reason="target";break
         if exitp is None:exitp=b[k][4]
         net=(side*(exitp-entry)-fee*(entry+exitp)-ODY_CARRY*entry)/risk
-        rows.append((b[j][0],b[k][0]+ODY_STEP,net,side,reason))
+        rows.append((b[j][0],b[k][0]+ODY_STEP,net,side,reason,j,k,entry,risk,exitp))
         i=k+1
     return rows
 
@@ -1609,21 +1651,73 @@ def ody_metrics(rows):
         eq+=x*12.5;peak=max(peak,eq);dd=max(dd,peak-eq)
     return dict(trades=len(vals),net_r=round(sum(vals),3),mean_r=round(statistics.mean(vals),4) if vals else None,pf=round(g/l,3) if l else None,win_pct=round(100*sum(x>0 for x in vals)/len(vals),1) if vals else None,drawdown_usd=round(dd,2),longs=sum(r[3]>0 for r in rows),shorts=sum(r[3]<0 for r in rows))
 
+def ody_challenge(b,rows,fee):
+    # Isolated one-market, one-model Phase 1 replay. No overlapping trades.
+    # Reference day start = higher of balance and previous candle equity;
+    # use a fixed $200 daily allowance (4% initial), not an exact prop-firm API.
+    # Risk includes modeled fees, funding reserve and an order-value cap.
+    balance=5000.;peak=balance;max_dd=0.;worst_day=0.;n=0;skips=0
+    day=None;day_ref=balance;day_start=balance;qualified=0
+    state="INCOMPLETE";net_by_day={};last_equity=balance
+    for row in rows:
+        _,_,_,side,reason,j,k,e,risk,exitp=row
+        entry_day=b[j][0]//86400000
+        if entry_day!=day:
+            if day is not None and net_by_day.get(day,0)>=25:qualified+=1
+            day=entry_day;day_ref=balance;day_start=balance
+        if balance>=5350 and qualified>=2:
+            state="MODEL_TARGET";break
+        if balance<=4700:state="INTERNAL_STOP";break
+        available=min(12.5,50+balance-day_ref,balance-4700,200+balance-day_ref,balance-4500)
+        if available<=0:skips+=1;continue
+        stop=e-side*risk
+        unit=risk+fee*(e+stop)+ODY_CARRY*e
+        qty=min(available/unit,1000/e)
+        if qty*e<10:skips+=1;continue
+        n+=1
+        last_equity=balance-qty*(fee*e+ODY_CARRY*e)
+        for z in range(j,k+1):
+            t,o,h,l,c,v=b[z]
+            candle_day=t//86400000
+            if candle_day!=day:
+                if net_by_day.get(day,0)>=25:qualified+=1
+                day=candle_day;day_ref=max(balance,last_equity);day_start=balance
+            adverse=l if side>0 else h
+            # A stop is assumed to fill first; use worse gap price if present.
+            if z==k and reason=="stop":adverse=exitp
+            mark=balance+qty*(side*(adverse-e)-fee*(e+adverse)-ODY_CARRY*e)
+            worst_day=max(worst_day,day_ref-mark)
+            max_dd=max(max_dd,peak-mark)
+            if mark<=4500 or mark<=day_ref-200:
+                state="MODEL_BREACH"
+            last_equity=balance+qty*(side*(c-e)-fee*(e+c)-ODY_CARRY*e)
+            peak=max(peak,last_equity)
+        net=qty*(side*(exitp-e)-fee*(e+exitp)-ODY_CARRY*e)
+        balance+=net;peak=max(peak,balance);max_dd=max(max_dd,peak-balance)
+        net_by_day[day]=net_by_day.get(day,0)+net
+        if state=="MODEL_BREACH":break
+    qualified=sum(v>=25 for v in net_by_day.values())
+    if state=="INCOMPLETE" and balance>=5350 and qualified>=2:state="MODEL_TARGET"
+    if state=="INCOMPLETE" and balance<=4700:state="INTERNAL_STOP"
+    return dict(status=state,end_usd=round(balance,2),net_usd=round(balance-5000,2),trades=n,skips=skips,qualified_days=qualified,max_drawdown_usd=round(max_dd,2),worst_day_loss_usd=round(worst_day,2))
+
 def ody_analyze(b,coin,ts):
     # b has only closed candles, latest contiguous segment.
     if len(b)<400:return dict(coin=coin,status="INSUFFICIENT_HISTORY",candles=len(b),models=[],candidates=[])
     fs=ody_features(b);split=int(len(b)*.6);models=[];candidates=[]
     for rule in ODY_RULES:
         train=ody_metrics(ody_test(b,fs,rule,100,split,ODY_FEE))
-        test=ody_metrics(ody_test(b,fs,rule,split,len(b),ODY_FEE))
+        test_rows=ody_test(b,fs,rule,split,len(b),ODY_FEE)
+        test=ody_metrics(test_rows)
+        challenge=ody_challenge(b,test_rows,ODY_FEE)
         stress=ody_metrics(ody_test(b,fs,rule,split,len(b),.0025))
         # Research only; current rotating history is not independent validation.
         review=(test["trades"]>=50 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.5 and stress["net_r"]>0)
-        models.append(dict(strategy=rule,train=train,test=test,stress=stress,review_candidate=review,approved=False))
+        models.append(dict(strategy=rule,train=train,test=test,stress=stress,challenge=challenge,hold_minutes=ody_holding(rule)*15,review_candidate=review,approved=False))
         hit=ody_signal(b,fs,len(b)-1,rule)
         if hit:
             sign,risk=hit;ref=b[-1][4];close=b[-1][0]+ODY_STEP
-            candidates.append(dict(id=coin+":"+rule+":"+str(close),strategy=rule,side="LONG" if sign>0 else "SHORT",reference=ref,stop=ref-sign*risk,target=ref+sign*risk*2.5,close_ms=close,expires_ms=close+ODY_STEP,approved=False))
+            candidates.append(dict(id=coin+":"+rule+":"+str(close),strategy=rule,side="LONG" if sign>0 else "SHORT",reference=ref,stop=ref-sign*risk,target=ref+sign*risk*ody_reward(rule),close_ms=close,expires_ms=close+ODY_STEP,approved=False))
     f=fs[-1]
     return dict(coin=coin,status="RESEARCH",candles=len(b),last_close=b[-1][4],close_ms=b[-1][0]+ODY_STEP,atr=f["atr"],trend="UP" if f["fast"]>f["slow"] else "DOWN",models=models,candidates=candidates,updated_at=dt.datetime.fromtimestamp(ts/1000,dt.timezone.utc).isoformat())
 
@@ -1691,7 +1785,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-12"
+    old["version"]="quant-12.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
