@@ -774,5 +774,241 @@ def main():
     finally:
         db.close()
 
+
+# V9: daily, long-only spot research. No exchange keys or orders.
+# Frozen hypotheses and fixed evaluation dates. V7/V8 databases retained.
+import statistics
+import urllib.parse
+import io
+import csv
+import zipfile
+
+QDB=DB.parent/"quant_v9.sqlite3"
+QSTART=dt.date(2021,6,1)
+QEND=dt.date(2026,12,1) # exclusive; completed days only
+QSYMS=tuple(x+"USDT" for x in ("BTC","ETH","SOL","BNB","XRP","ADA","DOGE","LTC","LINK","DOT","AVAX","BCH"))
+QRULES=("relative_strength","dual_momentum","risk_adjusted","btc_hold","equal_weight","cash")
+QPERIODS=(("development",dt.date(2022,1,1),dt.date(2025,1,1)),
+          ("validation",dt.date(2025,1,1),dt.date(2026,1,1)),
+          ("holdout",dt.date(2026,1,1),QEND))
+QARCHIVE=DB.parent/"v7_v8_final_status.json"
+_qwait=0.0
+
+def daynum(d): return (d-dt.date(1970,1,1)).days
+
+def qconnect():
+    d=sqlite3.connect(QDB,timeout=20)
+    d.row_factory=sqlite3.Row
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS qbars(sym TEXT,day INTEGER,o REAL,c REAL,qv REAL,PRIMARY KEY(sym,day));
+    CREATE TABLE IF NOT EXISTS qjobs(sym TEXT PRIMARY KEY,cursor INTEGER,source TEXT DEFAULT 'api',attempts INTEGER DEFAULT 0,error TEXT);
+    CREATE TABLE IF NOT EXISTS qmeta(k TEXT PRIMARY KEY,v TEXT);
+    """)
+    d.executemany("INSERT OR IGNORE INTO qjobs(sym,cursor) VALUES(?,?)",[(s,daynum(QSTART)) for s in QSYMS])
+    return d
+
+def qrequest(url):
+    global _qwait
+    req=urllib.request.Request(url,headers={"User-Agent":"SolanaEdgeResearch/9.0"})
+    try:
+        with urllib.request.urlopen(req,timeout=15) as r:
+            return r.read(8_000_000)
+    except HTTPError as e:
+        if e.code in (429,418):
+            delay=120
+            try: delay=max(delay,int(e.headers.get("Retry-After","120")))
+            except (ValueError,TypeError):pass
+            _qwait=time.monotonic()+delay
+        raise
+
+def qparse(sym,rows,lower,upper):
+    out={}
+    for x in rows:
+        try:
+            t=int(x[0])
+            if t>100_000_000_000_000:t//=1000
+            day=t//86400000
+            op,hi,lo,cl,qv=map(float,(x[1],x[2],x[3],x[4],x[7]))
+            if t%86400000 or not lower<=day<upper:continue
+            if not all(math.isfinite(z) for z in (op,hi,lo,cl,qv)) or min(op,hi,lo,cl)<=0 or qv<0 or hi<max(op,cl,lo) or lo>min(op,cl,hi):continue
+            out[day]=(sym,day,op,cl,qv)
+        except (TypeError,ValueError,IndexError,OverflowError):continue
+    return list(out.values())
+
+def qingest(d):
+    global _qwait
+    if time.monotonic()<_qwait:return
+    end=daynum(QEND)
+    job=d.execute("SELECT * FROM qjobs WHERE cursor<? AND attempts<3 ORDER BY CASE WHEN source='api' THEN 0 ELSE 1 END,cursor,sym LIMIT 1",(end,)).fetchone()
+    if not job:return
+    sym,cur,source=job["sym"],job["cursor"],job["source"]
+    try:
+        if source=="api":
+            upper=min(cur+1000,end)
+            params=urllib.parse.urlencode(dict(symbol=sym,interval="1d",startTime=cur*86400000,endTime=upper*86400000-1,limit=1000))
+            try:
+                raw=json.loads(qrequest("https://data-api.binance.vision/api/v3/klines?"+params))
+                if not isinstance(raw,list):raise ValueError("Invalid kline response")
+            except HTTPError as e:
+                if e.code not in (403,451):raise
+                # Public official static archives, not another trading endpoint.
+                d.execute("UPDATE qjobs SET source='archive',attempts=0,error=? WHERE sym=?",("Market API unavailable: HTTP "+str(e.code),sym))
+                d.commit();return
+            data=qparse(sym,raw,cur,upper)
+            if not data:raise ValueError("Empty historical range")
+            nxt=upper
+        else:
+            date=dt.date(1970,1,1)+dt.timedelta(days=cur)
+            nxtdate=dt.date(date.year+(date.month==12),1 if date.month==12 else date.month+1,1)
+            nxt=min(daynum(nxtdate),end)
+            month=date.strftime("%Y-%m")
+            url="https://data.binance.vision/data/spot/monthly/klines/"+sym+"/1d/"+sym+"-1d-"+month+".zip"
+            try:
+                raw=qrequest(url)
+            except HTTPError as e:
+                if e.code==404 and nxtdate>dt.datetime.now(dt.timezone.utc).date():
+                    raise ValueError("Monthly archive not yet published")
+                raise
+            with zipfile.ZipFile(io.BytesIO(raw)) as z:
+                file=next(n for n in z.namelist() if n.endswith(".csv"))
+                data=qparse(sym,csv.reader(io.StringIO(z.read(file).decode("utf-8-sig"))),cur,nxt)
+            if not data:raise ValueError("Empty archive")
+        d.executemany("INSERT OR IGNORE INTO qbars VALUES(?,?,?,?,?)",data)
+        d.execute("UPDATE qjobs SET cursor=?,attempts=0,error=NULL WHERE sym=?",(nxt,sym))
+        d.commit()
+        print(json.dumps({"v9_ingest":sym,"rows":len(data),"source":source,"cursor":nxt}),flush=True)
+    except (HTTPError,URLError,TimeoutError,ValueError,OSError,zipfile.BadZipFile,StopIteration) as e:
+        if isinstance(e,HTTPError) and e.code in (429,418):
+            d.execute("UPDATE qjobs SET error=? WHERE sym=?",("Rate limit; waiting",sym))
+        else:
+            d.execute("UPDATE qjobs SET attempts=attempts+1,error=? WHERE sym=?",(str(e)[:160],sym))
+        d.commit()
+        print(json.dumps({"v9_error":sym,"error":str(e)[:160]}),flush=True)
+
+def qtest(bars,rule,begin,end,fee):
+    # Every daily signal uses closes through yesterday only. Trades at today's
+    # open with modeled proportional costs. Weekly ranking, daily risk-off.
+    cash=200.; units={}; peak=200.; dd=0.; trades=0; turnover=0.; curve=[]; returns=[]; last=200.; exposure=0
+    start=daynum(begin); finish=daynum(end)
+    for t in range(start,finish):
+        equity=cash+sum(n*bars[s][t][0] for s,n in units.items())
+        prev=t-1; btc=bars["BTCUSDT"]
+        risk_on=btc[prev][1]>sum(btc[k][1] for k in range(t-200,t))/200
+        first=t==start
+        monday=(dt.date(1970,1,1)+dt.timedelta(days=t)).weekday()==0
+        target=None
+        if rule=="cash":target=[]
+        elif rule=="btc_hold":
+            if first:target=["BTCUSDT"]
+        elif rule=="equal_weight":
+            if first or monday:target=list(QSYMS)
+        elif not risk_on:target=[]
+        elif first or monday or not units:
+            scores=[]
+            br=btc[prev][1]/btc[prev-90][1]-1
+            for sym in QSYMS:
+                b=bars[sym]; c=b[prev][1]
+                # Prior 30-day median traded quote volume; no current-day data.
+                if statistics.median(b[k][2] for k in range(t-30,t))<5_000_000:continue
+                r90=c/b[prev-90][1]-1; r30=c/b[prev-30][1]-1
+                if r90<=0:continue
+                if rule=="relative_strength":
+                    score=r90
+                elif rule=="dual_momentum":
+                    if r90<=br or r30<=0 or c<=sum(b[k][1] for k in range(t-100,t))/100:continue
+                    score=(r30+r90)/2
+                else:
+                    vol=statistics.pstdev(math.log(b[k][1]/b[k-1][1]) for k in range(t-30,t))
+                    if vol<=0 or r30<=0:continue
+                    score=r90/(vol*math.sqrt(90))
+                scores.append((score,sym))
+            target=[s for _,s in sorted(scores,reverse=True)[:3]]
+        if target is not None and (set(target)!=set(units) or first or monday):
+            # Reserve enough cash for buys. Sell before buy. No margin.
+            wanted={s:equity*(1-fee*2)/len(target) for s in target} if target else {}
+            for s,n in list(units.items()):
+                px=bars[s][t][0]; value=n*px
+                amount=max(0.,value-wanted.get(s,0.))
+                if amount>1e-8:
+                    cash+=amount*(1-fee);units[s]-=amount/px;turnover+=amount;trades+=1
+                if units[s]<1e-12:units.pop(s,None)
+            for s,value in wanted.items():
+                px=bars[s][t][0]
+                buy=min(max(0.,value-units.get(s,0.)*px),cash/(1+fee))
+                if buy>1e-8:
+                    units[s]=units.get(s,0.)+buy/px;cash-=buy*(1+fee);turnover+=buy;trades+=1
+        equity=cash+sum(n*bars[s][t][1] for s,n in units.items())
+        # Report liquidation value incl exit costs at final close.
+        if t==finish-1:
+            eqcost=sum(n*bars[s][t][1]*fee for s,n in units.items())
+            turnover+=sum(n*bars[s][t][1] for s,n in units.items())
+            trades+=len(units);equity-=eqcost
+        peak=max(peak,equity);dd=max(dd,1-equity/peak)
+        returns.append(equity/last-1);last=equity
+        exposure+=bool(units)
+        if (t-start)%7==0 or t==finish-1:curve.append([str(dt.date(1970,1,1)+dt.timedelta(days=t)),round(equity,4)])
+    vol=statistics.pstdev(returns) if len(returns)>1 else 0
+    return dict(end=round(last,4),return_pct=round((last/200-1)*100,3),max_drawdown_pct=round(dd*100,3),
+                sharpe=round(statistics.mean(returns)/vol*math.sqrt(365),3) if vol else None,
+                orders=trades,turnover=round(turnover,3),exposure_pct=round(exposure/max(1,len(returns))*100,2),curve=curve)
+
+def qstate(d):
+    jobs=[dict(r) for r in d.execute("SELECT * FROM qjobs ORDER BY sym")]
+    counts={r[0]:r[1] for r in d.execute("SELECT sym,COUNT(*) FROM qbars GROUP BY sym")}
+    expected=daynum(QEND)-daynum(QSTART)
+    complete=[s for s in QSYMS if counts.get(s,0)==expected]
+    status=dict(mode="HISTORICAL_ONLY",universe=list(QSYMS),complete=len(complete),total=len(QSYMS),bars=sum(counts.values()),expected_bars=expected*len(QSYMS),
+                jobs=[dict(symbol=r["sym"],days=counts.get(r["sym"],0),expected=expected,source=r["source"],error=r["error"],attempts=r["attempts"]) for r in jobs],
+                results=[],limits="Fixed surviving universe, selection bias; USDT quote, normalized 200 units, not EUR; daily OHLCV, modeled fees, no live trading.")
+    if len(complete)!=len(QSYMS):
+        status["phase"]="DATA_BLOCKED" if all(r["cursor"]>=daynum(QEND) or r["attempts"]>=3 for r in jobs) else "INGESTING"
+        return status
+    cached=d.execute("SELECT v FROM qmeta WHERE k='results_v1'").fetchone()
+    if cached:
+        status["results"]=json.loads(cached[0]);status["phase"]="BACKTEST_COMPLETE";return status
+    bars={s:{} for s in QSYMS}
+    for r in d.execute("SELECT * FROM qbars ORDER BY day"):
+        bars[r["sym"]][r["day"]]=(r["o"],r["c"],r["qv"])
+    result=[]
+    for rule in QRULES:
+        periods={}
+        for name,begin,end in QPERIODS:
+            periods[name]=qtest(bars,rule,begin,end,.003)
+            if name=="holdout":periods["stress"]=qtest(bars,rule,begin,end,.01)
+        result.append(dict(strategy=rule,**periods))
+    benchmark=next(r for r in result if r["strategy"]=="btc_hold")
+    for r in result:
+        r["eligible_for_review"]=r["strategy"] in QRULES[:3] and all(r[p]["return_pct"]>0 for p in ("validation","holdout","stress")) and r["holdout"]["max_drawdown_pct"]<=25 and r["holdout"]["sharpe"] is not None and r["holdout"]["sharpe"]>=(benchmark["holdout"]["sharpe"] or 0) and r["holdout"]["orders"]>=20
+    d.execute("INSERT OR REPLACE INTO qmeta VALUES('results_v1',?)",(json.dumps(result),));d.commit()
+    status["results"]=result;status["phase"]="BACKTEST_COMPLETE"
+    print(json.dumps({"v9_complete":True,"results":[{"strategy":r["strategy"],"holdout":r["holdout"]["return_pct"]} for r in result]}),flush=True)
+    return status
+
+def quant_main():
+    DB.parent.mkdir(parents=True,exist_ok=True)
+    if not QARCHIVE.exists():
+        try: old=json.loads(STATUS.read_text(encoding="utf-8"))
+        except (OSError,ValueError):old={"mode":"PAPER","wallet_connected":False,"strategies":[]}
+        tmp=QARCHIVE.with_suffix(".tmp")
+        tmp.write_text(json.dumps(old,ensure_ascii=False),encoding="utf-8");tmp.replace(QARCHIVE)
+    old=json.loads(QARCHIVE.read_text(encoding="utf-8"))
+    with qconnect() as d:
+        qingest(d)
+        q=qstate(d)
+    old["legacy_updated_at"]=old.get("updated_at")
+    old["legacy_frozen"]=True
+    old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
+    old["version"]="quant-9"
+    old["status"]="OK"
+    old["error"]=None
+    old["retry_at"]=None
+    old["quant_v9"]=q
+    write_status(old)
+    print(json.dumps({"v9_phase":q["phase"],"bars":q["bars"],"complete":q["complete"]}),flush=True)
+
+# server.py invokes worker.main; keep legacy logic intact but switch entry point.
+legacy_main=main
+main=quant_main
+
 if __name__ == "__main__":
     main()
