@@ -984,6 +984,175 @@ def qstate(d):
     print(json.dumps({"v9_complete":True,"results":[{"strategy":r["strategy"],"holdout":r["holdout"]["return_pct"]} for r in result]}),flush=True)
     return status
 
+
+# V10: spot-derived hypothetical long/short research; no futures execution.
+# All historical dates have been seen during V9 and are exploratory, not OOS.
+ARULES=("adaptive_long","adaptive_long_short","bear_short","panic_recovery","adaptive_ml")
+APERIODS=QPERIODS
+BASE_FEE=.003
+BASE_SHORT_CARRY=.0003 # assumed daily charge, not observed funding
+STRESS_FEE=.01
+STRESS_SHORT_CARRY=.001
+GROSS_CAP=.60
+
+def afeatures(bars):
+    start=daynum(QSTART)+200;end=daynum(QEND)
+    features={s:{} for s in QSYMS}
+    regimes={}
+    for t in range(start,end):
+        btc=bars["BTCUSDT"];p=t-1;bc=btc[p][1]
+        m50=sum(btc[k][1] for k in range(t-50,t))/50
+        m200=sum(btc[k][1] for k in range(t-200,t))/200
+        br30=bc/btc[p-30][1]-1
+        regime="bull" if bc>m200 and m50>m200 and br30>0 else ("bear" if bc<m200 and m50<m200 and br30<0 else "range")
+        regimes[t]=regime
+        for sym in QSYMS:
+            b=bars[sym];c=b[p][1]
+            r7=c/b[p-7][1]-1;r30=c/b[p-30][1]-1;r90=c/b[p-90][1]-1
+            vol=statistics.pstdev(math.log(b[k][1]/b[k-1][1]) for k in range(t-30,t))
+            ma20=sum(b[k][1] for k in range(t-20,t))/20
+            dd=c/max(b[k][1] for k in range(t-30,t))-1
+            dayret=c/b[p-1][1]-1
+            prevret=b[p-1][1]/b[p-2][1]-1
+            qv=statistics.median(b[k][2] for k in range(t-30,t))
+            xs=[r7,r30,r90,vol,c/ma20-1,r30-br30,dd,dayret,br30]
+            features[sym][t]=dict(x=xs,r7=r7,r30=r30,r90=r90,vol=vol,dd=dd,dayret=dayret,prevret=prevret,liquid=qv>=5e6)
+    return features,regimes
+
+def amodel(bars,features,t):
+    # Rolling past-only logistic model; labels mature before decision date.
+    rows=[]
+    for k in range(max(daynum(QSTART)+200,t-365),t-5,3):
+        for sym in QSYMS:
+            f=features[sym].get(k)
+            if not f or not f["liquid"]:continue
+            move=bars[sym][k+5][0]/bars[sym][k][0]-1
+            rows.append((f["x"],float(move>.006)))
+    if len(rows)<150:return None
+    n=len(rows[0][0])
+    means=[statistics.mean(x[j] for x,y in rows) for j in range(n)]
+    scales=[max(1e-6,statistics.pstdev(x[j] for x,y in rows)) for j in range(n)]
+    data=[([1.]+[max(-5.,min(5.,(x[j]-means[j])/scales[j])) for j in range(n)],y) for x,y in rows]
+    w=[0.]*(n+1)
+    for _ in range(50):
+        grad=[0.]*(n+1)
+        for x,y in data:
+            pred=1/(1+math.exp(-max(-30.,min(30.,sum(a*b for a,b in zip(w,x))))))
+            for j in range(n+1):grad[j]+=(pred-y)*x[j]
+        for j in range(n+1):w[j]-=.15*(grad[j]/len(data)+(.02*w[j] if j else 0))
+    return means,scales,w
+
+def aprob(model,x):
+    if model is None:return None
+    means,scales,w=model
+    z=[1.]+[max(-5.,min(5.,(a-b)/c)) for a,b,c in zip(x,means,scales)]
+    return 1/(1+math.exp(-max(-30.,min(30.,sum(a*b for a,b in zip(w,z))))))
+
+def aprepare(bars):
+    fs,regimes=afeatures(bars)
+    # Cache model by calendar quarter. Fit only before the first day of quarter.
+    models={};probs={}
+    for t in sorted(regimes):
+        date=dt.date(1970,1,1)+dt.timedelta(days=t)
+        key=(date.year,(date.month-1)//3)
+        if key not in models:
+            models[key]=amodel(bars,fs,t)
+        probs[t]={s:aprob(models[key],fs[s][t]["x"]) for s in QSYMS}
+    return fs,regimes,probs
+
+def atarget(fs,regimes,probs,t,rule):
+    regime=regimes[t]
+    if rule=="panic_recovery":
+        if regime=="bear":return {}
+        cand=[(f["dayret"],s) for s in QSYMS for f in [fs[s][t]] if f["liquid"] and f["dd"]<=-.18 and f["r7"]<=-.08 and f["prevret"]<0 and f["dayret"]>=.025]
+        chosen=[s for _,s in sorted(cand,reverse=True)[:3]]
+        return {s:.30/len(chosen) for s in chosen} if chosen else {}
+    if regime=="range" or (regime=="bear" and rule=="adaptive_long") or (regime=="bull" and rule=="bear_short"):
+        return {}
+    sign=1 if regime=="bull" else -1
+    cand=[]
+    for s in QSYMS:
+        f=fs[s][t]
+        if not f["liquid"] or f["vol"]<=0 or sign*f["r30"]<=0 or sign*f["r90"]<=0:continue
+        if rule=="adaptive_ml":
+            p=probs[t][s]
+            if p is None or (sign>0 and p<.55) or (sign<0 and p>.40):continue
+        cand.append((sign*f["r90"]/(f["vol"]*math.sqrt(90)),s))
+    chosen=[s for _,s in sorted(cand,reverse=True)[:3]]
+    return {s:sign*GROSS_CAP/len(chosen) for s in chosen} if chosen else {}
+
+def atest(bars,prepared,rule,begin,end,fee,carry):
+    fs,regimes,probs=prepared
+    start=daynum(begin);finish=daynum(end)
+    cash=200.;units={};peak=200.;last=200.;dd=0.;orders=0;turnover=0.;fees=0.;fund=0.;rets=[];curve=[]
+    longdays=shortdays=flatdays=0;prevreg=None;panic_until=-1;ruined=False
+    for t in range(start,finish):
+        equity=cash+sum(n*bars[s][t][0] for s,n in units.items())
+        if equity<=0:
+            ruined=True;last=0.;dd=1.;curve.append([str(dt.date(1970,1,1)+dt.timedelta(days=t)),0]);break
+        regime=regimes[t]
+        monday=(t+3)%7==0
+        gross=sum(abs(n)*bars[s][t][0] for s,n in units.items())
+        target=None
+        if rule=="panic_recovery":
+            if units and (t>=panic_until or regime=="bear" or gross>.45*equity):
+                target={}
+            elif not units:
+                target=atarget(fs,regimes,probs,t,rule)
+                if target:panic_until=t+5
+        elif t==start or monday or prevreg!=regime or gross>.80*equity:
+            target=atarget(fs,regimes,probs,t,rule)
+        prevreg=regime
+        if target is not None:
+            # Signed units: proceeds from shorts remain collateral; gross target
+            # never exceeds 60% equity. Explicit modeled fees on all changes.
+            wanted={s:w*equity/bars[s][t][0] for s,w in target.items()}
+            for s in sorted(set(units)|set(wanted)):
+                old=units.get(s,0.);new=wanted.get(s,0.);delta=new-old
+                value=delta*bars[s][t][0]
+                if abs(value)>1e-8:
+                    cash-=value+abs(value)*fee;fees+=abs(value)*fee;turnover+=abs(value);orders+=1
+                if abs(new)>1e-12:units[s]=new
+                else:units.pop(s,None)
+        charge=sum(-n*bars[s][t][0]*carry for s,n in units.items() if n<0)
+        cash-=charge;fund+=charge
+        equity=cash+sum(n*bars[s][t][1] for s,n in units.items())
+        if t==finish-1:
+            val=sum(abs(n)*bars[s][t][1] for s,n in units.items())
+            equity-=val*fee;fees+=val*fee;turnover+=val;orders+=len(units)
+        equity=max(0.,equity)
+        if equity==0:ruined=True
+        peak=max(peak,equity);dd=max(dd,1-equity/peak)
+        rets.append(equity/last-1);last=equity
+        longdays+=any(n>0 for n in units.values());shortdays+=any(n<0 for n in units.values());flatdays+=not units
+        if (t-start)%7==0 or t==finish-1 or ruined:curve.append([str(dt.date(1970,1,1)+dt.timedelta(days=t)),round(equity,4)])
+        if ruined:break
+    vol=statistics.pstdev(rets) if len(rets)>1 else 0
+    return dict(end=round(last,4),return_pct=round((last/200-1)*100,3),max_drawdown_pct=round(dd*100,3),orders=orders,
+                sharpe=round(statistics.mean(rets)/vol*math.sqrt(365),3) if vol else None,long_days=longdays,short_days=shortdays,cash_days=flatdays,
+                fees=round(fees,4),short_carry=round(fund,4),ruined=ruined,curve=curve)
+
+def adaptive_state(d,q):
+    if q["phase"]!="BACKTEST_COMPLETE":return {"phase":"WAITING_FOR_V9","results":[]}
+    cache=d.execute("SELECT v FROM qmeta WHERE k='adaptive_v10_v1'").fetchone()
+    if cache:return json.loads(cache[0])
+    bars={s:{} for s in QSYMS}
+    for r in d.execute("SELECT * FROM qbars ORDER BY day"):
+        bars[r["sym"]][r["day"]]=(r["o"],r["c"],r["qv"])
+    prepared=aprepare(bars)
+    results=[]
+    for rule in ARULES:
+        periods={name:atest(bars,prepared,rule,begin,end,BASE_FEE,BASE_SHORT_CARRY) for name,begin,end in APERIODS}
+        periods["stress"]=atest(bars,prepared,rule,APERIODS[-1][1],APERIODS[-1][2],STRESS_FEE,STRESS_SHORT_CARRY)
+        results.append(dict(strategy=rule,**periods,eligible_for_live=False))
+    fs,regimes,probs=prepared
+    status=dict(phase="BACKTEST_COMPLETE",results=results,mode="HYPOTHETICAL_SHORT_RESEARCH",gross_cap=GROSS_CAP,
+                last_regime=regimes[max(regimes)],regime_date=str(dt.date(1970,1,1)+dt.timedelta(days=max(regimes))),
+                limitations="Spot price proxy for shorts, no observed funding, borrow, mark price or liquidation data. Reused historical periods are exploratory only. Daily close drawdown excludes intraday risk. No live orders.")
+    d.execute("INSERT OR REPLACE INTO qmeta VALUES('adaptive_v10_v1',?)",(json.dumps(status),));d.commit()
+    print(json.dumps({"v10_complete":True,"results":[{"strategy":r["strategy"],"historical_2026":r["holdout"]["return_pct"]} for r in results]}),flush=True)
+    return status
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -995,14 +1164,16 @@ def quant_main():
     with qconnect() as d:
         qingest(d)
         q=qstate(d)
+        adaptive=adaptive_state(d,q)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-9"
+    old["version"]="quant-10"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
     old["quant_v9"]=q
+    old["adaptive_v10"]=adaptive
     write_status(old)
     print(json.dumps({"v9_phase":q["phase"],"bars":q["bars"],"complete":q["complete"]}),flush=True)
 
