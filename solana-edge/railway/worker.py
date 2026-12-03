@@ -2440,6 +2440,149 @@ def fast14_telegram(d,odyssey):
     return status
 
 
+
+# V15: pre-specified hypotheses on synchronized major-coin baskets.
+# Research only; never route historical selection into Telegram automatically.
+V15_COINS=("BTC","ETH","SOL")
+V15_RULES=("regime_breakout","trend_pullback","liquidity_reversal","btc_lead_lag","relative_strength")
+V15_CACHE={}
+V15_NEXT=0.
+FAST_STEPS["1h"]=3600000
+
+def v15_features(b,step):
+    h=3600000//step
+    out=[];fast=slow=b[0][4]
+    for i,(t,o,hi,lo,c,v) in enumerate(b):
+        fast+=(c-fast)*2/(12*h+1);slow+=(c-slow)*2/(48*h+1)
+        if i<72*h:out.append(None);continue
+        prev=b[i-24*h:i]
+        a=sum(max(b[k][2]-b[k][3],abs(b[k][2]-b[k-1][4]),abs(b[k][3]-b[k-1][4])) for k in range(i-6*h,i))/(6*h)
+        vol=v/max(sum(x[5] for x in prev)/len(prev),1e-12)
+        sigma=statistics.pstdev([math.log(b[k][4]/b[k-1][4]) for k in range(i-48*h,i)])
+        scale=max(sigma*math.sqrt(6*h),.0025)
+        out.append(dict(fast=fast,slow=slow,atr=a,vol=vol,r1=math.log(c/b[i-h][4]),r6=math.log(c/b[i-6*h][4]),r24=math.log(c/b[i-24*h][4]),r72=math.log(c/b[i-72*h][4]),z6=math.log(c/b[i-6*h][4])/scale,scale=scale,top=max(x[2] for x in prev),bottom=min(x[3] for x in prev)))
+    return out
+
+def v15_pick(b,f,i,rule,step):
+    h=3600000//step
+    if any(f[c][i] is None for c in V15_COINS):return None
+    bt=f["BTC"][i];market=statistics.median(f[c][i]["r24"] for c in V15_COINS)
+    possible=[]
+    for coin in V15_COINS:
+        rows=b[coin];q=f[coin][i];t,o,hi,lo,c,v=rows[i]
+        a=q["atr"];risk=max(1.8*a,.006*c)
+        if a<=0 or risk/c>.045:continue
+        side=0;score=0.
+        trend=1 if q["fast"]>q["slow"] else -1
+        if rule=="regime_breakout":
+            if trend>0 and market>.005 and c>q["top"] and q["vol"]>=1.15:side=1
+            if trend<0 and market<-.005 and c<q["bottom"] and q["vol"]>=1.15:side=-1
+            score=abs(q["r24"])/q["scale"]
+        elif rule=="trend_pullback":
+            if trend>0 and q["r72"]>.02 and q["r6"]<-.003 and c>rows[i-1][2] and market>0:side=1
+            if trend<0 and q["r72"]<-.02 and q["r6"]>.003 and c<rows[i-1][3] and market<0:side=-1
+            score=abs(q["r72"])/q["scale"]
+        elif rule=="liquidity_reversal":
+            if abs(q["z6"])>=2 and q["vol"]<=.9 and abs(market)<.035:
+                if q["z6"]<0 and c>o:side=1
+                if q["z6"]>0 and c<o:side=-1
+            score=abs(q["z6"])
+        elif rule=="btc_lead_lag" and coin!="BTC":
+            # Lagged BTC shock, current altcoin response; no future information.
+            prev=f["BTC"][i-h]
+            if prev is None:continue
+            shock=prev["r6"];gap=shock-q["r6"]
+            if shock>=.012 and gap>=.009 and bt["r1"]>=0 and q["r1"]>0:side=1
+            if shock<=-.012 and gap<=-.009 and bt["r1"]<=0 and q["r1"]<0:side=-1
+            score=abs(gap)/q["scale"]
+        elif rule=="relative_strength":
+            if i%(4*h):continue
+            rel=q["r24"]-market
+            if market>=.01 and rel>=.006 and trend>0:side=1
+            if market<=-.01 and rel<=-.006 and trend<0:side=-1
+            score=abs(rel)/q["scale"]
+        if side:possible.append((score,coin,side,risk))
+    if not possible:return None
+    _,coin,side,risk=max(possible)
+    return coin,side,risk
+
+def v15_replay(b,signals,start,end,step,fee):
+    h=3600000//step;hold=8*h;i=start;vals=[];eq=peak=dd=0.;longs=shorts=0
+    while i+hold+1<=end:
+        hit=signals[i]
+        if hit:
+            coin,side,risk=hit;rows=b[coin]
+            if i+1<len(rows) and abs(rows[i+1][1]-rows[i][4])<=.5*risk:
+                trade=fast_trade(rows,i+1,side,risk,step,fee,hold)
+                if trade is not None:
+                    net,k=trade;vals.append(net);eq+=net;peak=max(peak,eq);dd=max(dd,peak-eq)
+                    longs+=side>0;shorts+=side<0;i=k+1;continue
+        i+=1
+    wins=sum(x for x in vals if x>0);loss=-sum(x for x in vals if x<0)
+    return dict(n=len(vals),r=round(eq,3),pf=round(wins/loss,3) if loss>0 else None,drawdown_r=round(dd,3),longs=longs,shorts=shorts,win_pct=round(100*sum(x>0 for x in vals)/len(vals),1) if vals else None)
+
+def v15_analyze(d,tf,now):
+    step=3600000 if tf=="1h" else ODY_STEP
+    source="v15_bars" if tf=="1h" else "ody_bars"
+    data={c:{x[0]:tuple(x) for x in d.execute("SELECT t,o,h,l,c,v FROM "+source+" WHERE coin=? ORDER BY t",(c,))} for c in V15_COINS}
+    common=sorted(set.intersection(*(set(data[c]) for c in V15_COINS)))
+    times=[]
+    for t in common:
+        if times and t!=times[-1]+step:times=[]
+        times.append(t)
+    times=times[-4500:];n=len(times)
+    if n<1000:return dict(tf=tf,state="WAITING",candles=n,models=[])
+    close=times[-1]+step
+    if V15_CACHE.get(tf,{}).get("close")==close:return V15_CACHE[tf]
+    b={c:[data[c][t] for t in times] for c in V15_COINS};f={c:v15_features(b[c],step) for c in V15_COINS}
+    a=n//2;z=3*n//4;models=[]
+    for rule in V15_RULES:
+        signals=[v15_pick(b,f,i,rule,step) for i in range(n)]
+        train=v15_replay(b,signals,0,a,step,.001)
+        validation=v15_replay(b,signals,a,z,step,.001)
+        test=v15_replay(b,signals,z,n,step,.001)
+        stress_v=v15_replay(b,signals,a,z,step,.0025)
+        stress_t=v15_replay(b,signals,z,n,step,.0025)
+        screen=train["n"]>=20 and min(validation["n"],test["n"])>=15 and all(x["r"]>0 for x in (train,validation,test,stress_v,stress_t)) and min(validation["pf"] or 0,test["pf"] or 0)>=1.25
+        models.append(dict(rule=rule,train=train,validation=validation,test=test,stress_validation=stress_v,stress_test=stress_t,screen=screen))
+    result=dict(tf=tf,state="RESEARCH",close=close,start=times[0],candles=n,models=models)
+    V15_CACHE[tf]=result
+    # Freeze first evaluation so rolling-window improvements cannot overwrite initial results.
+    d.execute("INSERT OR IGNORE INTO v15_initial VALUES(?,?,?)",(tf,now,json.dumps(result)));d.commit()
+    return result
+
+def v15_state(d):
+    global V15_NEXT
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS v15_bars(coin TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(coin,t));
+    CREATE TABLE IF NOT EXISTS v15_import(coin TEXT PRIMARY KEY,attempt INTEGER,error TEXT);
+    CREATE TABLE IF NOT EXISTS v15_initial(tf TEXT PRIMARY KEY,created INTEGER,body TEXT);
+    """)
+    now=int(time.time()*1000);step=3600000
+    if time.monotonic()>=V15_NEXT:
+        V15_NEXT=time.monotonic()+45
+        attempts={x["coin"]:x["attempt"] for x in d.execute("SELECT coin,attempt FROM v15_import")}
+        coin=min(V15_COINS,key=lambda c:attempts.get(c,0))
+        end=now-now%step
+        try:
+            last=d.execute("SELECT MAX(t) FROM v15_bars WHERE coin=?",(coin,)).fetchone()[0]
+            start=max(end-4500*step,last-3*step) if last else end-4500*step
+            if not last or last+step<end:
+                data=fast_download(coin,"1h",start,now)
+                if not data:raise ValueError("No closed hourly bars")
+                d.executemany("INSERT OR REPLACE INTO v15_bars VALUES(?,?,?,?,?,?,?)",[(x[0],*x[2:]) for x in data])
+                d.execute("DELETE FROM v15_bars WHERE coin=? AND t<?",(coin,end-4500*step))
+            d.execute("INSERT OR REPLACE INTO v15_import VALUES(?,?,NULL)",(coin,now))
+        except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError) as exc:
+            d.execute("INSERT OR REPLACE INTO v15_import VALUES(?,?,?)",(coin,now,str(exc)[:100]))
+            if isinstance(exc,HTTPError) and exc.code==429:V15_NEXT=time.monotonic()+180
+        d.commit()
+    results=[v15_analyze(d,tf,now) for tf in ("15m","1h")]
+    feeds=[dict(coin=c,candles=d.execute("SELECT COUNT(*) FROM v15_bars WHERE coin=?",(c,)).fetchone()[0],error=next((x[0] for x in d.execute("SELECT error FROM v15_import WHERE coin=?",(c,))),None)) for c in V15_COINS]
+    initial={x[0]:json.loads(x[1]) for x in d.execute("SELECT tf,body FROM v15_initial")}
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,results=results,initial=initial,screened=sum(m["screen"] for q in results for m in q["models"]),limitations="Fixed BTC/ETH/SOL basket; 50/25/25 chronological splits; next-open entry, one position per model, 8h maximum hold, 2R target; assumed 0.1% per side and 0.25% stress plus 0.02% carry. Short rolling samples, no independent validation, no live orders or notifications.")
+
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -2479,10 +2622,14 @@ def quant_main():
         except Exception as exc:
             odyssey["fast14"]["breadth_models"]=dict(state="ERROR",models=[],reason=type(exc).__name__)
         odyssey["fast14"]["live_alerts"]=dict(enabled=False,state="DISABLED",mode="RESEARCH_WEB_ONLY",automatic_orders=False)
+        try:odyssey["quant15"]=v15_state(d)
+        except Exception as exc:
+            d.rollback();odyssey["quant15"]=dict(mode="RESEARCH_ONLY",error=type(exc).__name__)
+            print("quant15 error "+type(exc).__name__,flush=True)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-14.3"
+    old["version"]="quant-15.0"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
