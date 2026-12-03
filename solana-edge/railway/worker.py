@@ -2150,6 +2150,179 @@ def telegram_state(d,odyssey):
         TG_NEXT=max(TG_NEXT,time.monotonic()+60)
     return status
 
+
+# V14: independent fast-timeframe research. Never included in trade alerts.
+FAST_RULES=("crash_momentum","short_retest","selloff_reversal")
+FAST_NEXT=0.
+FAST_FIXED=("BTC","ETH","SOL")
+FAST_STEPS={"1m":60000,"5m":300000}
+def fast_download(coin,tf,start,now):
+    step=FAST_STEPS[tf]
+    raw=ody_info(dict(type="candleSnapshot",req=dict(coin=coin,interval=tf,startTime=start,endTime=now)))
+    if not isinstance(raw,list):raise ValueError("Invalid fast snapshot")
+    out={}
+    for x in raw:
+        try:
+            t=int(x["t"]);o,h,l,c,v=map(float,(x["o"],x["h"],x["l"],x["c"],x["v"]))
+            if t%step or t<start or t+step>now or min(o,h,l,c)<=0 or v<0 or not all(math.isfinite(z) for z in (o,h,l,c,v)) or h<max(o,l,c) or l>min(o,h,c):continue
+            out[t]=(coin,tf,t,o,h,l,c,v)
+        except (ValueError,TypeError,KeyError,OverflowError):continue
+    return sorted(out.values(),key=lambda x:x[2])
+
+def fast_features(b):
+    out=[];ema=b[0][4];slow=ema
+    for i,(t,o,h,l,c,v) in enumerate(b):
+        ema+=(c-ema)*2/21;slow+=(c-slow)*2/61
+        if i<60:out.append(None);continue
+        prev=b[i-20:i]
+        a=sum(max(b[k][2]-b[k][3],abs(b[k][2]-b[k-1][4]),abs(b[k][3]-b[k-1][4])) for k in range(i-14,i))/14
+        vol=v/max(sum(x[5] for x in prev)/20,1e-12)
+        ret=(c/b[i-3][4]-1)
+        ret12=c/b[i-12][4]-1
+        risk=max(1.7*a,.003*c)
+        out.append(dict(atr=a,vol=vol,ret3=ret,ret12=ret12,ema=ema,slow=slow,risk=risk,body=(c-o)/max(a,1e-12),top=max(x[2] for x in b[i-8:i]),bottom=min(x[3] for x in b[i-8:i]),wick=(min(o,c)-l)/max(h-l,1e-12)))
+    return out
+
+def fast_hit(b,f,i,rule):
+    q=f[i]
+    if not q or q["atr"]<=0:return None
+    t,o,h,l,c,v=b[i];a=q["atr"];risk=q["risk"]
+    # Previous-bar ATR avoids suppressing the very shock under investigation.
+    if risk/c>.04:return None
+    if rule=="crash_momentum":
+        if q["ret3"]<=-max(.006,2.4*a/c) and c<q["bottom"] and q["vol"]>=1.35 and c<o and q["ema"]<q["slow"]:return -1,risk
+    elif rule=="short_retest":
+        if q["ret12"]<=-.008 and q["ema"]<q["slow"] and b[i-1][4]>b[i-3][4] and c<b[i-1][3] and q["vol"]>=.85:return -1,risk
+    elif rule=="selloff_reversal":
+        # Price/volume proxy only: not actual liquidation-feed data.
+        if q["ret12"]<=-.012 and l<q["bottom"]-.3*a and c>q["bottom"] and c>o and q["wick"]>=.35 and q["vol"]>=1.5:return 1,risk
+    return None
+
+def fast_trade(b,j,side,risk,step,fee,hold=12):
+    if j+hold>len(b):return None
+    entry=b[j][1];stop=entry-side*risk;target=entry+side*2*risk
+    if min(entry,stop,target)<=0:return None
+    for k in range(j,j+hold):
+        t,o,h,l,c,v=b[k]
+        if t!=b[j][0]+(k-j)*step:return None
+        if (side>0 and l<=stop) or (side<0 and h>=stop):
+            px=min(o,stop) if side>0 else max(o,stop);break
+        if (side>0 and h>=target) or (side<0 and l<=target):
+            px=target;break
+    else:px=b[j+hold-1][4]
+    return (side*(px-entry)-fee*(entry+px)-ODY_CARRY*entry)/risk,k
+
+def fast_replay(b,f,rule,start,end,step,fee):
+    vals=[];i=max(60,start)
+    while i+13<=end:
+        hit=fast_hit(b,f,i,rule)
+        if hit and abs(b[i+1][1]-b[i][4])<=.5*hit[1]:
+            result=fast_trade(b,i+1,*hit,step,fee)
+            if result is not None:
+                vals.append(result[0]);i=result[1]+1;continue
+        i+=1
+    wins=sum(x for x in vals if x>0);loss=-sum(x for x in vals if x<0)
+    return dict(n=len(vals),r=round(sum(vals),3),pf=round(wins/loss,3) if loss>0 else None)
+
+def fast_analyze(b,coin,tf):
+    step=FAST_STEPS[tf]
+    if len(b)<400:return dict(coin=coin,tf=tf,candles=len(b),models=[],hits=[],state="WARMUP")
+    f=fast_features(b);q=f[-1];split=int(len(b)*.6);models=[];hits=[]
+    for rule in FAST_RULES:
+        train=fast_replay(b,f,rule,60,split,step,.001)
+        test=fast_replay(b,f,rule,split,len(b),step,.001)
+        stress=fast_replay(b,f,rule,split,len(b),step,.0025)
+        screen=train["n"]>=20 and test["n"]>=30 and train["r"]>0 and test["r"]>0 and (test["pf"] or 0)>=1.3 and stress["r"]>0
+        models.append(dict(rule=rule,train=train,test=test,stress=stress,screen=screen))
+        hit=fast_hit(b,f,len(b)-1,rule)
+        if hit:
+            side,risk=hit
+            hits.append(dict(rule=rule,side="SHORT" if side<0 else "LONG",risk=risk,reference=b[-1][4],close=b[-1][0]+step,screen=screen))
+    return dict(coin=coin,tf=tf,candles=len(b),close=b[-1][0]+step,models=models,hits=hits,state="RESEARCH",ret3_pct=round(q["ret3"]*100,3),ret12_pct=round(q["ret12"]*100,3),vol=round(q["vol"],2),trend="DOWN" if q["ema"]<q["slow"] else "UP")
+
+def fast_observe(d,item,now):
+    # Every detected research trigger gets its own prospective simulation.
+    # No historical trade is inserted into this journal.
+    coin=item["coin"];tf=item["tf"];step=FAST_STEPS[tf]
+    for e in d.execute("SELECT id,rule,entry_t,body FROM fast14_events WHERE coin=? AND tf=? AND state='PENDING'",(coin,tf)).fetchall():
+        if now<e["entry_t"]+12*step:continue
+        h=json.loads(e["body"]);rows=[tuple(x) for x in d.execute("SELECT t,o,h,l,c,v FROM fast14_bars WHERE coin=? AND tf=? AND t>=? AND t<? ORDER BY t",(coin,tf,e["entry_t"],e["entry_t"]+12*step))]
+        if len(rows)<12 or rows[0][0]!=e["entry_t"]:
+            # Allow for ingestion lag; distinguish missing data from a loss.
+            if now>e["entry_t"]+30*step:d.execute("UPDATE fast14_events SET state='DATA_GAP' WHERE id=?",(e["id"],))
+            continue
+        if abs(rows[0][1]-h["reference"])>.5*h["risk"]:
+            d.execute("UPDATE fast14_events SET state='SKIP_GAP' WHERE id=?",(e["id"],));continue
+        trade=fast_trade(rows,0,-1 if h["side"]=="SHORT" else 1,h["risk"],step,.0025)
+        if trade is None:d.execute("UPDATE fast14_events SET state='DATA_GAP' WHERE id=?",(e["id"],));continue
+        d.execute("UPDATE fast14_events SET state='SETTLED',net_r=? WHERE id=?",(trade[0],e["id"]))
+    if item.get("state")!="RESEARCH" or now-item.get("close",0)>=step:return
+    for h in item["hits"]:
+        if d.execute("SELECT 1 FROM fast14_events WHERE coin=? AND tf=? AND rule=? AND state='PENDING'",(coin,tf,h["rule"])).fetchone():continue
+        # First complete bar beginning strictly after actual detection.
+        entry_t=(now//step+1)*step
+        ident=coin+":"+tf+":"+h["rule"]+":"+str(h["close"])
+        d.execute("INSERT OR IGNORE INTO fast14_events VALUES(?,?,?,?,?,?, 'PENDING',NULL)",(ident,coin,tf,h["rule"],entry_t,json.dumps(h)))
+
+def fast_state(d,odyssey):
+    global FAST_NEXT
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS fast14_bars(coin TEXT,tf TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(coin,tf,t));
+    CREATE TABLE IF NOT EXISTS fast14_status(coin TEXT,tf TEXT,attempt INTEGER,body TEXT,error TEXT,PRIMARY KEY(coin,tf));
+    CREATE TABLE IF NOT EXISTS fast14_events(id TEXT PRIMARY KEY,coin TEXT,tf TEXT,rule TEXT,entry_t INTEGER,body TEXT,state TEXT,net_r REAL);
+    """)
+    crypto=[m for m in odyssey["markets"] if ":" not in m["coin"]]
+    synced=[m for m in crypto if not m.get("stale")]
+    down=sum(m.get("trend")=="DOWN" for m in synced)
+    universe=list(dict.fromkeys([(m["coin"],"5m") for m in crypto]+[(c,"1m") for c in FAST_FIXED]))
+    # Continue observing pending instruments even after they leave the top 20.
+    pending=[(x[0],x[1]) for x in d.execute("SELECT DISTINCT coin,tf FROM fast14_events WHERE state='PENDING'")]
+    work=list(dict.fromkeys(universe+pending))
+    if time.monotonic()>=FAST_NEXT and time.monotonic()>=ODY_NEXT-20:
+        FAST_NEXT=time.monotonic()+25
+        attempts={(x["coin"],x["tf"]):x["attempt"] for x in d.execute("SELECT coin,tf,attempt FROM fast14_status")}
+        batch=[]
+        for tf,limit in (("1m",1),("5m",3)):
+            batch+=sorted([x for x in work if x[1]==tf],key=lambda x:attempts.get(x,0))[:limit]
+        for coin,tf in batch:
+            now=int(time.time()*1000);step=FAST_STEPS[tf];end=now-now%step
+            try:
+                last=d.execute("SELECT MAX(t) FROM fast14_bars WHERE coin=? AND tf=?",(coin,tf)).fetchone()[0]
+                start=max(end-4500*step,last-3*step) if last else end-4500*step
+                bars=fast_download(coin,tf,start,now)
+                if not bars:raise ValueError("No closed fast bars")
+                d.executemany("INSERT OR REPLACE INTO fast14_bars VALUES(?,?,?,?,?,?,?,?)",bars)
+                d.execute("DELETE FROM fast14_bars WHERE coin=? AND tf=? AND t<?",(coin,tf,end-4500*step))
+                old=d.execute("SELECT body FROM fast14_status WHERE coin=? AND tf=?",(coin,tf)).fetchone()
+                item=json.loads(old[0]) if old and old[0] else None
+                if not item or item.get("close")!=bars[-1][2]+step:
+                    b=[]
+                    for x in d.execute("SELECT t,o,h,l,c,v FROM fast14_bars WHERE coin=? AND tf=? ORDER BY t",(coin,tf)):
+                        if b and x[0]!=b[-1][0]+step:b=[]
+                        b.append(tuple(x))
+                    item=fast_analyze(b,coin,tf)
+                item["received_ms"]=now
+                fast_observe(d,item,int(time.time()*1000))
+                d.execute("INSERT OR REPLACE INTO fast14_status VALUES(?,?,?,?,NULL)",(coin,tf,now,json.dumps(item)))
+            except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError) as exc:
+                d.execute("INSERT OR IGNORE INTO fast14_status VALUES(?,?,?,NULL,NULL)",(coin,tf,now))
+                d.execute("UPDATE fast14_status SET attempt=?,error=? WHERE coin=? AND tf=?",(now,str(exc)[:120],coin,tf))
+                if isinstance(exc,HTTPError) and exc.code==429:
+                    FAST_NEXT=time.monotonic()+120;d.commit();break
+            d.commit()
+    now=int(time.time()*1000);markets=[]
+    for coin,tf in universe:
+        row=d.execute("SELECT body,error FROM fast14_status WHERE coin=? AND tf=?",(coin,tf)).fetchone()
+        item=json.loads(row[0]) if row and row[0] else dict(coin=coin,tf=tf,state="WAITING",models=[],hits=[],candles=0)
+        item["error"]=row[1] if row else None
+        item["stale"]=bool(item["error"]) or now-item.get("close",0)>=FAST_STEPS[tf]
+        if item["stale"]:item["hits"]=[]
+        markets.append(item)
+    journal=[dict(rule=x[0],tf=x[1],state=x[2],n=x[3],net_r=round(x[4] or 0,3)) for x in d.execute("SELECT rule,tf,state,COUNT(*),SUM(net_r) FROM fast14_events GROUP BY rule,tf,state")]
+    raw=sum(len(m.get("candidates",[])) for m in odyssey["markets"])
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,breadth=dict(down=down,total=len(synced),expected=len(crypto)),legacy_raw=raw,legacy_setups=len(odyssey["scanner"]["setups"]),markets=markets,journal=journal,ready=sum(m["state"]=="RESEARCH" for m in markets),fresh=sum(not m["stale"] for m in markets),models=sum(len(m["models"]) for m in markets),screened=sum(mo["screen"] for m in markets for mo in m["models"]),hits=sum(len(m["hits"]) for m in markets),limitations="5m top-20 rotation, 1m BTC/ETH/SOL rotation; not tick streaming. Closed candles only, short rolling history, selection bias, independent paper observations not portfolio results. No real liquidation data. No order or Telegram alert from V14.")
+
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -2181,10 +2354,14 @@ def quant_main():
         odyssey["scanner"]["setups"]=setups
         odyssey["alert_profile"]=dict(mode="EXPERIMENTAL_MANUAL",risk_budget_usd=ALERT_RISK_USD,reference_capital_usd=5000,max_leverage=20,margin_cap_usd=ALERT_MARGIN_CAP,margin_target_usd=ALERT_MARGIN_TARGET,notional_cap_usd=ALERT_NOTIONAL_CAP,automatic_orders=False,sizing_example=tg_size(dict(reference=100.,stop=99.,target=102.5,side="LONG",sz_decimals=3,source_max_leverage=20)))
         odyssey["telegram"]=telegram_state(d,odyssey)
+        try:odyssey["fast14"]=fast_state(d,odyssey)
+        except Exception as exc:
+            d.rollback();odyssey["fast14"]=dict(mode="RESEARCH_ONLY",error=type(exc).__name__)
+            print("fast14 error "+type(exc).__name__,flush=True)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-13.1"
+    old["version"]="quant-14.0"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
