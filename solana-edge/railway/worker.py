@@ -2055,7 +2055,7 @@ def tg_message(c,z):
     expires=dt.datetime.fromtimestamp(c["expires_ms"]/1000,dt.timezone.utc).strftime("%H:%M UTC")
     margin_line="Modellhebel: "+str(z["leverage"])+"x | Margin: "+fmt(z["margin_usd"],2)+" $ ("+fmt(z["margin_pct"],2)+" %)"
     return "\n".join([
-        "ODYSSEY QUANT V14.3 | LIVE-SIGNAL",
+        "ODYSSEY QUANT V18 | LIVE-SIGNAL",
         "",
         ("🟢 LONG" if c["side"]=="LONG" else "🔴 SHORT")+" "+label+" | "+fmt(z["pct"],3)+" %",
         "Entry: "+fmt(z["entry"],z["n"])+" $",
@@ -2120,6 +2120,25 @@ def telegram_state(d,odyssey):
             # Acknowledgement is marked before sending to avoid repeats after timeout.
             d.execute("UPDATE tg_pair_v1 SET confirmed=1 WHERE k=?",(ident,));d.commit()
             tg_call(token,"sendMessage",dict(chat_id=chat,text="✅ Odyssey Quant verbunden. Du erhältst ausschließlich aktuelle, gefilterte Live-Setups zur manuellen Ausführung. Kein automatischer Handel.\nhttps://solana-edge-mobile.vercel.app",link_preview_options={"is_disabled":True}))
+            return status
+        # Explicit one-time delivery test requested 2026-12-03. No live order.
+        test18="manual-v18-20261203-1712"
+        d.execute("CREATE TABLE IF NOT EXISTS tg_requested_test_v18(k TEXT,id TEXT,state TEXT,attempt INTEGER,PRIMARY KEY(k,id))")
+        row18=d.execute("SELECT state FROM tg_requested_test_v18 WHERE k=? AND id=?",(ident,test18)).fetchone()
+        status["requested_test_v18"]=row18[0] if row18 else "PENDING"
+        a18=odyssey.get("adaptive18",{})
+        if not row18 and a18.get("profile_ready",0)>=odyssey["scanner"]["crypto_count"] and a18.get("book_ready",0)>=10 and len(a18.get("feeds",[]))>=3:
+            d.execute("INSERT INTO tg_requested_test_v18 VALUES(?,?,'ATTEMPTED',?)",(ident,test18,int(time.time()*1000)));d.commit()
+            try:
+                sample=dict(coin="TEST",label="TEST-COIN",side="LONG",strategy="utc_opening_range",reference=100.,stop=99.,target=102.5,sz_decimals=3,expires_ms=int(time.time()*1000)+900000,source_max_leverage=20)
+                z=tg_size(sample)
+                if not z:raise RuntimeError("Test sizing failed")
+                message="🧪 EINMALIGER V18-FUNKTIONSTEST – NICHT HANDELN\nFiktive Preise und fiktiver Coin, auf ausdrücklichen Wunsch. Nur Telegram- und Formatprüfung.\n\n"+tg_message(sample,z)
+                tg_call(token,"sendMessage",dict(chat_id=chat,text=message,link_preview_options={"is_disabled":True}))
+                state18="SENT"
+            except RuntimeError:state18="FAILED"
+            d.execute("UPDATE tg_requested_test_v18 SET state=? WHERE k=? AND id=?",(state18,ident,test18));d.commit()
+            status["requested_test_v18"]=state18
             return status
         scanner=odyssey.get("scanner",{})
         if not scanner.get("rank_fresh"):return status
@@ -2768,6 +2787,309 @@ def v16_state(d,q):
             if n>=4000:d.execute("INSERT OR IGNORE INTO v16_first_cost17 VALUES('baseline',?)",(json.dumps(dict(start=times[0],end=times[-1],n=n,models=models)),));d.commit()
     return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,errors=errors,matched_contiguous=n,models=models,screened=sum(m["screen"] for m in models),costs=v16_costs(q),limitations="Funding history from Hyperliquid; funding settlement approximated by hourly opens; published crypto taker fees plus estimated execution; actual fills not verified. Context snapshots are newly collected, no historic open interest backtest. Partial funding tests are provisional; no signal promotion.")
 
+
+# V18: per-coin market profiles, regime router and idiosyncratic shock research.
+# News and order-book observations are collected prospectively; never backfilled
+# using the time an article claims to have been published.
+import xml.etree.ElementTree as V18_XML
+from email.utils import parsedate_to_datetime as v18_rss_date
+V18_CACHE={}
+V18_BOOK_NEXT=0.
+V18_NEWS_NEXT=0.
+V18_META_NEXT=0.
+V18_META={}
+V18_MEME={"DOGE","kPEPE","PEPE","TRUMP","PUMP","FARTCOIN","WIF","kBONK","kSHIB","PENGU","SPX"}
+V18_MAJOR={"BTC","ETH"}
+V18_ALT={"SOL","XRP","BNB","LINK","NEAR","SUI","ADA","AVAX","DOT","LTC","BCH","ATOM","UNI","APT"}
+V18_FEEDS=(
+    ("Federal Reserve","https://www.federalreserve.gov/feeds/press_monetary.xml","macro"),
+    ("Ethereum Foundation","https://blog.ethereum.org/en/feed.xml","ETH"),
+    ("CoinDesk","https://www.coindesk.com/arc/outboundfeeds/rss/?outputType=xml","media"),
+    ("Bitcoin.com News","https://news.bitcoin.com/feed/","media"),
+)
+V18_ALIASES={"BTC":r"\bbitcoin\b|\bBTC\b","ETH":r"\bethereum\b|\bETH\b","SOL":r"\bsolana\b","XRP":r"\bXRP\b|\bripple\b","BNB":r"\bBNB\b","LINK":r"\bchainlink\b","NEAR":r"\bnear protocol\b","SUI":r"\bsui blockchain\b|\bSUI token\b","DOGE":r"\bdogecoin\b|\bDOGE\b","kPEPE":r"\bpepe coin\b|\bPEPE token\b","TRUMP":r"\btrump coin\b|\bTRUMP token\b|\btrump memecoin\b","PUMP":r"\bpump\.fun\b|\bPUMP token\b","HYPE":r"\bhyperliquid\b|\bHYPE token\b","ZEC":r"\bzcash\b|\bZEC\b","XMR":r"\bmonero\b|\bXMR\b","LIT":r"\blighter protocol\b|\bLIT token\b","ZRO":r"\blayerzero\b|\bZRO\b","ENA":r"\bethena\b|\bENA\b","UNI":r"\buniswap\b|\bUNI token\b","VVV":r"\bvenice ai\b|\bVVV token\b","ADA":r"\bcardano\b|\bADA token\b","MON":r"\bmonad\b|\bMON token\b"}
+V18_RULES=("adaptive_router","relative_shock_follow","relative_shock_fade")
+def v18_group(coin):
+    return "MAJOR" if coin in V18_MAJOR else "MEME" if coin in V18_MEME else "ALT" if coin in V18_ALT else "SPECIAL" if ":" not in coin else "MACRO"
+
+def v18_contiguous(rows,step):
+    b=[]
+    for r in rows:
+        r=tuple(r)
+        if b and r[0]!=b[-1][0]+step:b=[]
+        b.append(r)
+    return b
+
+def v18_features(b,btc,coin,step):
+    # All classifications depend only on data available at the signal close.
+    day=86400000//step;h=3600000//step
+    n=len(b);out=[None]*n
+    rr=[0.]+[math.log(b[i][4]/b[i-1][4]) for i in range(1,n)]
+    br=[btc.get(x[0]) for x in b]
+    pxvol=[x[4]*x[5] for x in b]
+    prefix=[0.]
+    for x in pxvol:prefix.append(prefix[-1]+x)
+    f=ody_features(b) if step==ODY_STEP else None
+    ff=fast_features(b)
+    for i in range(max(day,101),n):
+        q=ff[i];r=rr[i];p=b[i][4]
+        if q is None or q["atr"]<=0:continue
+        sample=rr[i-day:i];vol=statistics.pstdev(sample)
+        past=br[i-day:i]
+        beta=corr=z=None
+        if br[i] is not None and all(x is not None for x in past):
+            mean=statistics.mean(past);var=sum((x-mean)**2 for x in past)
+            mu=statistics.mean(sample)
+            if var>1e-14:
+                cov=sum((x-mu)*(y-mean) for x,y in zip(sample,past))
+                beta=cov/var
+                corr=cov/max(math.sqrt(var*sum((x-mu)**2 for x in sample)),1e-12)
+                residual=[x-beta*y for x,y in zip(sample,past)]
+                z=(r-beta*br[i]-statistics.mean(residual))/max(statistics.pstdev(residual),.0004)
+        turnover=prefix[i+1]-prefix[i+1-day]
+        liq="HIGH" if turnover>=250e6 else "MEDIUM" if turnover>=30e6 else "LOW"
+        trend="TREND" if abs(q["ema"]/q["slow"]-1)>=max(.003,2.0*vol) else "RANGE"
+        shock=q["vol"]>=2.0 and abs(r)>=max(.004,2.5*vol) and (coin=="BTC" or z is not None and abs(z)>=2.5)
+        out[i]=dict(turnover=turnover,liquidity=liq,volatility=vol*math.sqrt(day)*100,vol_ratio=q["vol"],atr_pct=100*q["atr"]/p,beta=beta,corr=corr,residual_z=z,regime="SHOCK" if shock else trend,atr=q["atr"],ret=r,ema=q["ema"],slow=q["slow"],wick=q["wick"],top=q["top"],bottom=q["bottom"],legacy=f[i] if f else None)
+    return out,f
+
+def v18_hit(b,fs,legacy,i,rule,coin,step):
+    q=fs[i]
+    if q is None:return None
+    t,o,hi,lo,p,v=b[i];a=q["atr"];side=0;selected=rule
+    risk=max(2.2*a,.007*p)
+    if risk/p>.045 or q["turnover"]<5e6:return None
+    group=v18_group(coin)
+    if rule=="adaptive_router":
+        if step!=ODY_STEP:return None
+        # Fixed router, not fitted on the test interval.
+        if q["regime"]=="SHOCK":
+            order=("compression_release","trend_break") if group!="MEME" else ("failed_breakout","compression_release")
+        elif group=="MAJOR" and q["liquidity"]=="HIGH":
+            order=("utc_opening_range","efficiency_pullback") if q["regime"]=="TREND" else ("failed_breakout","recovery")
+        elif q["regime"]=="TREND":
+            order=("efficiency_pullback","trend_break")
+        else:order=("compression_release","failed_breakout")
+        for selected in order:
+            hit=ody_signal(b,legacy,i,selected)
+            if hit:return hit[0],max(hit[1],.007*p),ody_holding(selected),selected
+        return None
+    if rule=="relative_shock_follow":
+        if q["regime"]!="SHOCK":return None
+        if p>o and p>q["top"] and p>=hi-.35*(hi-lo):side=1
+        elif p<o and p<q["bottom"] and p<=lo+.35*(hi-lo):side=-1
+    elif rule=="relative_shock_fade":
+        if i<1 or fs[i-1] is None or fs[i-1]["regime"]!="SHOCK":return None
+        prev=fs[i-1]
+        if prev["ret"]<0 and p>o and p>b[i-1][4] and lo>=b[i-1][3]:side=1
+        elif prev["ret"]>0 and p<o and p<b[i-1][4] and hi<=b[i-1][2]:side=-1
+    if not side:return None
+    return side,risk,12 if step==ODY_STEP else 18,selected
+
+def v18_replay(b,hits,start,end,step,fee):
+    i=start;vals=[];eq=peak=dd=0.;longs=shorts=0
+    while i<end-1:
+        hit=hits[i]
+        if hit:
+            side,risk,hold,selected=hit
+            if i+1+hold<=end and abs(b[i+1][1]-b[i][4])<=.5*risk:
+                trade=fast_trade(b,i+1,side,risk,step,fee,hold)
+                if trade is not None:
+                    net,k=trade;vals.append(net);eq+=net;peak=max(peak,eq);dd=max(dd,peak-eq)
+                    longs+=side>0;shorts+=side<0;i=k+1;continue
+        i+=1
+    gain=sum(x for x in vals if x>0);loss=-sum(x for x in vals if x<0)
+    return dict(n=len(vals),r=round(eq,3),pf=round(gain/loss,3) if loss else None,dd=round(dd,3),longs=longs,shorts=shorts)
+
+def v18_analyze(b,btc,coin,tf):
+    step=ODY_STEP if tf=="15m" else 300000
+    if len(b)<1000:return dict(coin=coin,tf=tf,candles=len(b),models=[],state="WARMUP")
+    f,legacy=v18_features(b,btc,coin,step)
+    n=len(b);a=n//2;z=3*n//4;models=[]
+    rules=V18_RULES if tf=="15m" else V18_RULES[1:]
+    for rule in rules:
+        hits=[v18_hit(b,f,legacy,i,rule,coin,step) for i in range(n)]
+        fee=ody_cost(coin);stress=ody_cost(coin,True)
+        train=v18_replay(b,hits,0,a,step,fee);valid=v18_replay(b,hits,a,z,step,fee);test=v18_replay(b,hits,z,n,step,fee)
+        sv=v18_replay(b,hits,a,z,step,stress);st=v18_replay(b,hits,z,n,step,stress)
+        screen=train["n"]>=20 and min(valid["n"],test["n"])>=15 and all(x["r"]>0 for x in (train,valid,test,sv,st)) and min(valid["pf"] or 0,test["pf"] or 0)>=1.25
+        models.append(dict(rule=rule,train=train,validation=valid,test=test,stress_validation=sv,stress_test=st,screen=screen,trigger=bool(hits[-1])))
+    profile=dict(f[-1] or {});profile.pop("legacy",None)
+    return dict(coin=coin,tf=tf,candles=n,close=b[-1][0]+step,state="RESEARCH",profile=profile,models=models)
+
+def v18_book(coin,notional=1000.):
+    raw=ody_info(dict(type="l2Book",coin=coin))
+    stamp=int(raw["time"]);now=int(time.time()*1000)
+    if raw.get("coin")!=coin or not -3000<=now-stamp<=20000:raise ValueError("Book stale")
+    levels=raw["levels"]
+    bids,asks=[[(float(x["px"]),float(x["sz"])) for x in side[:20] if float(x["px"])>0 and float(x["sz"])>0] for side in levels]
+    if not bids or not asks or bids[0][0]>=asks[0][0] or not all(math.isfinite(x) for side in (bids,asks) for row in side for x in row):raise ValueError("Invalid book")
+    mid=(bids[0][0]+asks[0][0])/2
+    def impact(side):
+        remaining=notional/mid;qty=remaining;amount=0.
+        for p,q in side:
+            take=min(remaining,q);amount+=take*p;remaining-=take
+            if remaining<=1e-12:return abs(amount/qty/mid-1)*10000
+        return None
+    bd=sum(p*q for p,q in bids if p>=mid*.998);ad=sum(p*q for p,q in asks if p<=mid*1.002)
+    return dict(t=stamp,mid=mid,spread_bps=(asks[0][0]-bids[0][0])/mid*10000,bid_depth=bd,ask_depth=ad,imbalance=(bd-ad)/max(bd+ad,1e-9),buy_bps=impact(asks),sell_bps=impact(bids),notional=notional)
+
+def v18_news(d,source,url,kind,now):
+    req=urllib.request.Request(url,headers={"User-Agent":"OdysseyResearch/18.0","Accept":"application/rss+xml, application/atom+xml, application/xml, text/xml"})
+    with urllib.request.urlopen(req,timeout=5) as res:raw=res.read(1500001)
+    if len(raw)>1500000 or b"<!DOCTYPE" in raw.upper() or b"<!ENTITY" in raw.upper():raise ValueError("Feed rejected")
+    root=V18_XML.fromstring(raw)
+    def val(node,names):
+        for x in node:
+            if x.tag.split("}")[-1] in names and x.text:return x.text.strip()
+        return ""
+    items=[x for x in root.iter() if x.tag.split("}")[-1] in ("item","entry")][:50]
+    count=0
+    for item in items:
+        title=val(item,("title",));key=val(item,("guid","id","link")) or title
+        date=val(item,("pubDate","published","updated","date"))
+        if not title or not date:continue
+        try:
+            try:pub=v18_rss_date(date)
+            except (ValueError,TypeError):pub=dt.datetime.fromisoformat(date.replace("Z","+00:00"))
+            if not pub.tzinfo:continue
+            ts=int(pub.timestamp()*1000)
+        except (ValueError,TypeError,OverflowError,AttributeError):continue
+        if ts>now+60000 or now-ts>7*86400000:continue
+        matched=[kind] if kind in V18_ALIASES else [c for c,p in V18_ALIASES.items() if re.search(p,title,re.I)] if kind=="media" else ["MACRO"]
+        if not matched:continue
+        ident=hashlib.sha256((source+"|"+key).encode()).hexdigest()
+        # Source timestamp is shown, but only first observed time can begin an event study.
+        fresh=0<=now-ts<=15*60000
+        for c in matched:
+            d.execute("INSERT OR IGNORE INTO v18_news VALUES(?,?,?,?,?,?,?)",(ident,c,source," ".join(title.split()[:12])[:180],ts,now,int(fresh)))
+        count+=1
+    return count
+
+def v18_state(d,ody):
+    global V18_BOOK_NEXT,V18_NEWS_NEXT,V18_META_NEXT,V18_META
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS v18_models(coin TEXT,tf TEXT,close INTEGER,body TEXT,PRIMARY KEY(coin,tf));
+    CREATE TABLE IF NOT EXISTS v18_books(coin TEXT,t INTEGER,body TEXT,PRIMARY KEY(coin,t));
+    CREATE TABLE IF NOT EXISTS v18_book_attempt(coin TEXT PRIMARY KEY,t INTEGER,error TEXT);
+    CREATE TABLE IF NOT EXISTS v18_news(id TEXT,coin TEXT,source TEXT,title TEXT,published INTEGER,seen INTEGER,fresh INTEGER,PRIMARY KEY(id,coin));
+    CREATE TABLE IF NOT EXISTS v18_news_feed(source TEXT PRIMARY KEY,t INTEGER,n INTEGER,error TEXT);
+    CREATE TABLE IF NOT EXISTS v18_event_returns(id TEXT,coin TEXT,horizon INTEGER,ret REAL,PRIMARY KEY(id,coin,horizon));
+    CREATE TABLE IF NOT EXISTS v18_context(coin TEXT,t INTEGER,oi REAL,funding REAL,mark REAL,PRIMARY KEY(coin,t));
+    """)
+    now=int(time.time()*1000)
+    markets={m["coin"]:m for m in ody["markets"]}
+    coins=list(markets);crypto=[c for c in coins if ":" not in c]
+    # Prioritize actual current signal candidates, then the least recently sampled books.
+    priority=[c["coin"] for c in ody["scanner"]["setups"]]
+    if time.monotonic()>=V18_BOOK_NEXT:
+        V18_BOOK_NEXT=time.monotonic()+25
+        attempts=dict(d.execute("SELECT coin,t FROM v18_book_attempt"))
+        batch=list(dict.fromkeys(priority+sorted(coins,key=lambda c:attempts.get(c,0))))[:4]
+        for c in batch:
+            try:
+                size=next((x.get("sizing",{}).get("order",1000.) for x in ody["scanner"]["setups"] if x["coin"]==c),1000.)
+                book=v18_book(c,max(1000.,size))
+                d.execute("INSERT OR REPLACE INTO v18_books VALUES(?,?,?)",(c,book["t"],json.dumps(book)))
+                d.execute("INSERT OR REPLACE INTO v18_book_attempt VALUES(?,?,NULL)",(c,now))
+            except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError,KeyError) as exc:
+                d.execute("INSERT OR REPLACE INTO v18_book_attempt VALUES(?,?,?)",(c,now,type(exc).__name__))
+                if isinstance(exc,HTTPError) and exc.code==429:V18_BOOK_NEXT=time.monotonic()+120;break
+        d.execute("DELETE FROM v18_books WHERE t<?",(now-7*86400000,));d.commit()
+    if time.monotonic()>=V18_NEWS_NEXT:
+        V18_NEWS_NEXT=time.monotonic()+50
+        attempts=dict(d.execute("SELECT source,t FROM v18_news_feed"))
+        source,url,kind=min(V18_FEEDS,key=lambda x:attempts.get(x[0],0))
+        try:
+            n=v18_news(d,source,url,kind,now)
+            d.execute("INSERT OR REPLACE INTO v18_news_feed VALUES(?,?,?,NULL)",(source,now,n))
+        except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError,V18_XML.ParseError) as exc:
+            d.execute("INSERT OR REPLACE INTO v18_news_feed VALUES(?,?,0,?)",(source,now,type(exc).__name__))
+        d.commit()
+    if time.monotonic()>=V18_META_NEXT:
+        V18_META_NEXT=time.monotonic()+150
+        try:
+            meta,ctx=ody_info(dict(type="metaAndAssetCtxs"))
+            for a,x in zip(meta["universe"],ctx):
+                c=a["name"]
+                if c not in crypto:continue
+                try:
+                    oi,funding,mark=map(float,(x["openInterest"],x["funding"],x["markPx"]))
+                    if all(math.isfinite(y) for y in (oi,funding,mark)) and oi>=0 and mark>0:
+                        d.execute("INSERT OR IGNORE INTO v18_context VALUES(?,?,?,?,?)",(c,now,oi,funding,mark))
+                except (KeyError,ValueError,TypeError):continue
+            d.execute("DELETE FROM v18_context WHERE t<?",(now-30*86400000,));d.commit()
+        except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError,KeyError):pass
+    # Backtests processed in bounded batches; stale cache never enters the live signal stream.
+    work=[]
+    for tf,step in (("15m",ODY_STEP),("5m",300000)):
+        for c in crypto:
+            if tf=="15m":
+                close=markets[c].get("close_ms",0)
+            else:
+                x=d.execute("SELECT MAX(t) FROM fast14_bars WHERE coin=? AND tf='5m'",(c,)).fetchone()[0];close=x+step if x else 0
+            row=d.execute("SELECT close FROM v18_models WHERE coin=? AND tf=?",(c,tf)).fetchone()
+            if close and (not row or row[0]!=close):work.append((row[0] if row else 0,c,tf,step,close))
+    # Favor first coverage, then oldest model.
+    btc_cache={}
+    for _,c,tf,step,close in sorted(work,key=lambda x:x[0])[:5]:
+        if tf=="15m":sql="SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t";args=(c,);btc_args=("BTC",)
+        else:sql="SELECT t,o,h,l,c,v FROM fast14_bars WHERE coin=? AND tf='5m' ORDER BY t";args=(c,);btc_args=("BTC",)
+        if tf not in btc_cache:
+            bb=v18_contiguous(d.execute(sql,btc_args),step);btc_cache[tf]={bb[i][0]:math.log(bb[i][4]/bb[i-1][4]) for i in range(1,len(bb))}
+        b=v18_contiguous(d.execute(sql,args),step)
+        b=[r for r in b if r[0]+step<=now]
+        item=v18_analyze(b,btc_cache[tf],c,tf)
+        d.execute("INSERT OR REPLACE INTO v18_models VALUES(?,?,?,?)",(c,tf,close,json.dumps(item)));d.commit()
+    # Prospectively evaluate price reaction from first full bar after observation.
+    for event in d.execute("SELECT id,coin,seen FROM v18_news WHERE fresh=1 AND seen>? ORDER BY seen DESC LIMIT 300",(now-7*86400000,)).fetchall():
+        targets=crypto if event["coin"]=="MACRO" else [event["coin"]]
+        t=(event["seen"]//ODY_STEP+1)*ODY_STEP
+        for c in targets:
+            for horizon in (60,240):
+                finish=t+horizon*60000-ODY_STEP
+                if now<finish+ODY_STEP:continue
+                if d.execute("SELECT 1 FROM v18_event_returns WHERE id=? AND coin=? AND horizon=?",(event["id"],c,horizon)).fetchone():continue
+                x=d.execute("SELECT o FROM ody_bars WHERE coin=? AND t=?",(c,t)).fetchone()
+                y=d.execute("SELECT c FROM ody_bars WHERE coin=? AND t=?",(c,finish)).fetchone()
+                if x and y and x[0]>0:d.execute("INSERT OR IGNORE INTO v18_event_returns VALUES(?,?,?,?)",(event["id"],c,horizon,100*(y[0]/x[0]-1)))
+    d.commit()
+    profiles=[];models=[]
+    for c,m in markets.items():
+        row=d.execute("SELECT body FROM v18_books WHERE coin=? ORDER BY t DESC LIMIT 1",(c,)).fetchone()
+        book=json.loads(row[0]) if row else None
+        if book:book["fresh"]=0<=int(time.time()*1000)-book["t"]<=240000
+        recent=d.execute("SELECT t,oi,funding,mark FROM v18_context WHERE coin=? ORDER BY t DESC LIMIT 1",(c,)).fetchone()
+        prev=d.execute("SELECT oi FROM v18_context WHERE coin=? AND t<=? ORDER BY t DESC LIMIT 1",(c,now-900000)).fetchone()
+        context=dict(t=recent[0],oi=recent[1],funding=recent[2],oi_change_pct=100*(recent[1]/prev[0]-1) if prev and prev[0]>0 else None) if recent else None
+        q=d.execute("SELECT body FROM v18_models WHERE coin=? AND tf='15m'",(c,)).fetchone()
+        q=json.loads(q[0]) if q else {}
+        profile=dict(q.get("profile",{}))
+        profile.update(coin=c,group=v18_group(c),volume24h=m.get("volume24h"),book=book,context=context,profile_close=q.get("close"),strategies=m.get("screened_models",[]),news_recent=d.execute("SELECT COUNT(*) FROM v18_news WHERE coin=? AND fresh=1 AND seen>?",(c,now-3600000)).fetchone()[0])
+        profiles.append(profile)
+        for x in d.execute("SELECT body FROM v18_models WHERE coin=?",(c,)):
+            models.append(json.loads(x[0]))
+    # Existing experimentally screened signals remain manual; add a source-book
+    # execution-cost guard. Book is a proxy, not the actual trust.trade venue.
+    by_coin={p["coin"]:p for p in profiles};kept=[];blocked=[]
+    for c in ody["scanner"]["setups"]:
+        p=by_coin[c["coin"]];book=p["book"];size=c.get("sizing",{}).get("order",0)
+        cap=3.1 if ":" in c["coin"] else 6.0
+        if not book or not book["fresh"] or int(time.time()*1000)-book["t"]>90000:reason="BOOK_STALE"
+        elif book["notional"]<size or book["buy_bps"] is None or book["sell_bps"] is None:reason="DEPTH_INSUFFICIENT"
+        elif max(book["buy_bps"],book["sell_bps"])>cap:reason="EXECUTION_COST_HIGH"
+        elif abs(book["mid"]-c["reference"])>.25*abs(c["reference"]-c["stop"]):reason="PRICE_MOVED"
+        else:
+            c["liquidity_check"]=dict(spread_bps=book["spread_bps"],buy_bps=book["buy_bps"],sell_bps=book["sell_bps"],book_ms=book["t"])
+            kept.append(c);continue
+        blocked.append(dict(coin=c["coin"],strategy=c["strategy"],reason=reason))
+    ody["scanner"]["setups"]=kept
+    news=[dict(id=x[0],coin=x[1],source=x[2],headline=x[3],published=x[4],seen=x[5],fresh=bool(x[6])) for x in d.execute("SELECT id,coin,source,title,published,seen,fresh FROM v18_news ORDER BY seen DESC,published DESC LIMIT 16")]
+    feeds=[dict(source=x[0],t=x[1],n=x[2],error=x[3]) for x in d.execute("SELECT source,t,n,error FROM v18_news_feed")]
+    reactions=[dict(coin=x[0],minutes=x[1],n=x[2],avg_return=x[3],mean_abs=x[4]) for x in d.execute("SELECT coin,horizon,COUNT(*),AVG(ret),AVG(ABS(ret)) FROM v18_event_returns GROUP BY coin,horizon")]
+    return dict(mode="RESEARCH_PLUS_LIVE_LIQUIDITY_GUARD",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. No new model automatically promoted.")
+
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -2799,6 +3121,10 @@ def quant_main():
         odyssey["scanner"]["setups"]=setups
         odyssey["cost17"]=dict(source="https://help.upcomers.com/en/articles/16759717-fees-and-how-your-order-fills",crypto=dict(maker=.00015,taker=.0004,execution_allowance=.0002,base=ODY_BASE,stress=ODY_STRESS),index=dict(maker=.00003,taker=.00009,execution_allowance=.00005,base=.00014,stress=.0004),carry_allowance=ODY_CARRY,forward_journals="unchanged historical cost assumptions",sizing="stress costs")
         odyssey["alert_profile"]=dict(mode="EXPERIMENTAL_MANUAL",risk_budget_usd=ALERT_RISK_USD,reference_capital_usd=5000,max_leverage=20,margin_cap_usd=ALERT_MARGIN_CAP,margin_target_usd=ALERT_MARGIN_TARGET,notional_cap_usd=ALERT_NOTIONAL_CAP,automatic_orders=False,sizing_example=tg_size(dict(reference=100.,stop=99.,target=102.5,side="LONG",sz_decimals=3,source_max_leverage=20)))
+        try:odyssey["adaptive18"]=v18_state(d,odyssey)
+        except Exception as exc:
+            d.rollback();odyssey["adaptive18"]=dict(mode="ERROR",error=type(exc).__name__)
+            print("adaptive18 error "+type(exc).__name__,flush=True)
         odyssey["telegram"]=telegram_state(d,odyssey)
         try:odyssey["fast14"]=fast_state(d,odyssey)
         except Exception as exc:
@@ -2819,7 +3145,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-17.0"
+    old["version"]="quant-18.0"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
