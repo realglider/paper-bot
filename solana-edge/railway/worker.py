@@ -2321,7 +2321,7 @@ def fast_state(d,odyssey):
         markets.append(item)
     journal=[dict(rule=x[0],tf=x[1],state=x[2],n=x[3],net_r=round(x[4] or 0,3)) for x in d.execute("SELECT rule,tf,state,COUNT(*),SUM(net_r) FROM fast14_events GROUP BY rule,tf,state")]
     raw=sum(len(m.get("candidates",[])) for m in odyssey["markets"])
-    return dict(mode="RESEARCH_ONLY",updated_ms=now,breadth=dict(down=down,total=len(synced),expected=len(crypto)),legacy_raw=raw,legacy_setups=len(odyssey["scanner"]["setups"]),markets=markets,journal=journal,ready=sum(m["state"]=="RESEARCH" for m in markets),fresh=sum(not m["stale"] for m in markets),models=sum(len(m["models"]) for m in markets),screened=sum(mo["screen"] for m in markets for mo in m["models"]),hits=sum(len(m["hits"]) for m in markets),limitations="5m top-20 rotation, 1m BTC/ETH/SOL rotation; not tick streaming. Closed candles only, short rolling history, selection bias, independent paper observations not portfolio results. No real liquidation data. No order or Telegram alert from V14.")
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,breadth=dict(down=down,total=len(synced),expected=len(crypto)),legacy_raw=raw,legacy_setups=len(odyssey["scanner"]["setups"]),markets=markets,journal=journal,ready=sum(m["state"]=="RESEARCH" for m in markets),fresh=sum(not m["stale"] for m in markets),models=sum(len(m["models"]) for m in markets),screened=sum(mo["screen"] for m in markets for mo in m["models"]),hits=sum(len(m["hits"]) for m in markets),limitations="5m top-20 rotation, 1m BTC/ETH/SOL rotation; not tick streaming. Closed candles only, short rolling history, selection bias, independent paper observations not portfolio results. No real liquidation data. No orders from V14. Live research alerts are separate from trade signals.")
 
 
 
@@ -2394,6 +2394,66 @@ def breadth14_state(d,odyssey):
     return B14_CACHE
 
 
+
+# User-requested live research notifications: no order instructions, no sizing.
+FAST_TG_NEXT=0.
+def fast14_telegram(d,odyssey):
+    global FAST_TG_NEXT
+    status=dict(enabled=True,state="WAITING_FOR_PAIR",activation="PENDING",sent=0,failed=0,mode="LIVE_RESEARCH_ALERTS",automatic_orders=False)
+    token=os.environ.get("TELEGRAM_BOT_TOKEN","").strip()
+    code=os.environ.get("TELEGRAM_PAIR_CODE","").strip()
+    if not token or not code:return status
+    ident=hashlib.sha256((token+"\0"+code).encode()).hexdigest()
+    pair=d.execute("SELECT chat,confirmed FROM tg_pair_v1 WHERE k=?",(ident,)).fetchone()
+    if not pair or not pair["chat"] or not pair["confirmed"]:return status
+    chat=pair["chat"];status["state"]="ACTIVE"
+    d.execute("CREATE TABLE IF NOT EXISTS fast14_tg(k TEXT,id TEXT,attempt INTEGER,state TEXT,PRIMARY KEY(k,id))")
+    count=dict(d.execute("SELECT state,COUNT(*) FROM fast14_tg WHERE k=? AND id<>'activation-v14.2' GROUP BY state",(ident,)).fetchall())
+    status["sent"]=count.get("SENT",0);status["failed"]=count.get("FAILED",0)+count.get("ATTEMPTED",0)
+    row=d.execute("SELECT state FROM fast14_tg WHERE k=? AND id='activation-v14.2'",(ident,)).fetchone()
+    status["activation"]=row[0] if row else "PENDING"
+    if time.monotonic()<FAST_TG_NEXT:return status
+    FAST_TG_NEXT=time.monotonic()+25
+    if odyssey.get("telegram",{}).get("state")!="PAIRED":return status
+    now=int(time.time()*1000);f=odyssey.get("fast14",{})
+    if not row:
+        eid="activation-v14.2"
+        message="✅ Odyssey V14.2 – Live-Crash-Radar aktiv.\n1m BTC/ETH/SOL und 5m Top 20. Neue Muster erscheinen als Forschungsalarm, nicht als Kauf-/Verkaufssignal. Keine automatischen Orders. Bestehende experimentelle Signale bleiben separat.\nhttps://solana-edge-mobile.vercel.app/lab.html#crash-lab"
+    else:
+        if f.get("error") or now-f.get("updated_ms",0)>120000:return status
+        last=d.execute("SELECT MAX(attempt) FROM fast14_tg WHERE k=? AND id<>'activation-v14.2'",(ident,)).fetchone()[0]
+        if last and now-last<600000:return status
+        candidates=[]
+        for m in f.get("markets",[]):
+            if m.get("stale") or m.get("error"):continue
+            for h in m.get("hits",[]):
+                step=FAST_STEPS.get(m["tf"],0)
+                if not step or not 0<=now-h["close"]<step:continue
+                eid=m["coin"]+":"+m["tf"]+":"+h["rule"]+":"+str(h["close"])
+                if d.execute("SELECT 1 FROM fast14_tg WHERE k=? AND id=?",(ident,eid)).fetchone():continue
+                candidates.append((bool(h["screen"]),abs(m.get("ret3_pct",0)),eid,m,h))
+        if not candidates:return status
+        _,_,eid,m,h=max(candidates,key=lambda x:(x[0],x[1],x[2]))
+        name={"crash_momentum":"Crash Momentum","short_retest":"Short Retest","selloff_reversal":"Selloff Reversal"}.get(h["rule"],h["rule"])
+        message=("🔎 V14.2 LIVE-FORSCHUNGSALARM – KEIN HANDELSSIGNAL\n"
+                 +m["coin"]+" | "+m["tf"]+" | "+name+"\n"
+                 +"Beobachtete Richtung: "+h["side"]+"\n"
+                 +"Kerzenschluss: "+dt.datetime.fromtimestamp(h["close"]/1000,dt.timezone.utc).strftime("%H:%M UTC")+"\n"
+                 +"Historischer Vorfilter: "+("bestanden, nicht unabhängig validiert" if h["screen"] else "NICHT bestanden")+"\n"
+                 +"Nur Marktbeobachtung/Paper-Test. Keine Orderanweisung.\nhttps://solana-edge-mobile.vercel.app/lab.html#crash-lab")
+    d.execute("INSERT INTO fast14_tg VALUES(?,?,?,'ATTEMPTED')",(ident,eid,now));d.commit()
+    try:
+        tg_call(token,"sendMessage",dict(chat_id=chat,text=message,link_preview_options={"is_disabled":True}))
+        result="SENT"
+    except RuntimeError:
+        result="FAILED";FAST_TG_NEXT=time.monotonic()+120;status["state"]="DELIVERY_ERROR"
+    d.execute("UPDATE fast14_tg SET state=? WHERE k=? AND id=?",(result,ident,eid));d.commit()
+    if eid=="activation-v14.2":status["activation"]=result
+    elif result=="SENT":status["sent"]+=1
+    else:status["failed"]+=1
+    return status
+
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -2432,10 +2492,13 @@ def quant_main():
         try:odyssey["fast14"]["breadth_models"]=breadth14_state(d,odyssey)
         except Exception as exc:
             odyssey["fast14"]["breadth_models"]=dict(state="ERROR",models=[],reason=type(exc).__name__)
+        try:odyssey["fast14"]["live_alerts"]=fast14_telegram(d,odyssey)
+        except Exception as exc:
+            d.rollback();odyssey["fast14"]["live_alerts"]=dict(enabled=True,state="ERROR",error=type(exc).__name__)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-14.1"
+    old["version"]="quant-14.2"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
