@@ -2583,6 +2583,180 @@ def v15_state(d):
     return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,results=results,initial=initial,screened=sum(m["screen"] for q in results for m in q["models"]),limitations="Fixed BTC/ETH/SOL basket; 50/25/25 chronological splits; next-open entry, one position per model, 8h maximum hold, 2R target; assumed 0.1% per side and 0.25% stress plus 0.02% carry. Short rolling samples, no independent validation, no live orders or notifications.")
 
 
+
+# V16: execution-cost attribution + historical funding as a distinct feature.
+# Hypotheses frozen, no automatic promotion. Hourly rates from public Hyperliquid.
+V16_NEXT=0.
+V16_CACHE={}
+V16_RULES=("crowding_trend","crowding_reversal","funding_regime")
+V16_H=3600000
+
+def v16_costs(q):
+    result=[]
+    for group in q.get("results",[]):
+        for m in group.get("models",[]):
+            net=m["test"]["r"];stress=m["stress_test"]["r"]
+            # Identical trades, linear execution fee; carry allowance remains.
+            before=net+(net-stress)*2/3
+            result.append(dict(tf=group["tf"],rule=m["rule"],n=m["test"]["n"],before_execution=round(before,3),execution_cost_r=round(before-net,3),net=net,stress=stress,break_even_side_pct=round(.1*before/(before-net),4) if before>0 and before-net>0 else None))
+    return result
+
+def v16_fetch(d,coin,start,end):
+    raw=ody_info(dict(type="fundingHistory",coin=coin,startTime=start,endTime=end))
+    if not isinstance(raw,list):raise ValueError("Invalid funding history")
+    rows={}
+    for x in raw:
+        try:
+            t=int(x["time"]);rate=float(x["fundingRate"])
+            hour=t-t%V16_H
+            if x.get("coin")!=coin or not start<=t<=end or t-hour>120000 or not math.isfinite(rate) or abs(rate)>.05:continue
+            rows[hour]=(coin,hour,rate)
+        except (ValueError,TypeError,KeyError):continue
+    if not rows:raise ValueError("No funding rows")
+    d.executemany("INSERT OR REPLACE INTO v16_rates VALUES(?,?,?)",rows.values())
+    return len(rows)
+
+def v16_signals(b,f,rates,rule):
+    result=[]
+    for i,t in enumerate([x[0] for x in b["BTC"]]):
+        if i<168 or any(f[c][i] is None for c in V15_COINS):
+            result.append(None);continue
+        market=statistics.median(f[c][i]["r24"] for c in V15_COINS)
+        choices=[]
+        for c in V15_COINS:
+            hist=[rates[c].get(t-j*V16_H) for j in range(1,169)]
+            rate=rates[c].get(t)
+            if rate is None or any(x is None for x in hist):continue
+            sd=max(statistics.pstdev(hist),.000015)
+            z=(rate-statistics.mean(hist))/sd
+            q=f[c][i];px=b[c][i][4];a=q["atr"]
+            if a<=0:continue
+            risk=max(2.2*a,.009*px)
+            if risk/px>.06:continue
+            side=0
+            # Rate at start of signal candle; known before its close.
+            if rule=="crowding_trend":
+                if z>=1.8 and market<-.01 and q["r24"]<0:side=-1
+                if z<=-1.8 and market>.01 and q["r24"]>0:side=1
+            elif rule=="crowding_reversal":
+                if z>=2 and q["r6"]>.008 and px<b[c][i][1]:side=-1
+                if z<=-2 and q["r6"]<-.008 and px>b[c][i][1]:side=1
+            elif rule=="funding_regime":
+                if z<=-1.8 and market<-.01 and q["fast"]<q["slow"]:side=-1
+                if z<=-1.8 and market>.01 and q["fast"]>q["slow"]:side=1
+            if side:choices.append((abs(z),c,side,risk))
+        if choices:
+            _,c,side,risk=max(choices);result.append((c,side,risk))
+        else:result.append(None)
+    return result
+
+def v16_replay(b,rates,signals,start,end):
+    i=max(168,start);vals=[[],[],[]];hold=24
+    while i+hold+1<=end:
+        hit=signals[i]
+        if not hit:i+=1;continue
+        c,side,risk=hit;rows=b[c];j=i+1
+        entry=rows[j][1];stop=entry-side*risk;target=entry+side*2*risk
+        if abs(entry-rows[i][4])>.5*risk or min(entry,stop,target)<=0:i+=1;continue
+        for k in range(j,j+hold):
+            t,o,h,l,px,v=rows[k]
+            if (side>0 and l<=stop) or (side<0 and h>=stop):
+                exitp=min(o,stop) if side>0 else max(o,stop);break
+            if (side>0 and h>=target) or (side<0 and l<=target):
+                exitp=target;break
+        else:exitp=rows[k][4]
+        payments=[];missing=False
+        for n in range(j,k+1):
+            t,o,*_=rows[n];rate=rates[c].get(t)
+            if rate is None:missing=True;break
+            pay=side*rate*o
+            # Entry/exit hour boundary uncertainty: charge adverse only.
+            payments.append(max(pay,0.) if n in (j,k) else pay)
+        if missing:i=k+1;continue
+        gross=(side*(exitp-entry)-sum(payments))/risk
+        for fee,arr in zip((0.,.001,.0025),vals):arr.append(gross-fee*(entry+exitp)/risk)
+        i=k+1
+    def met(arr):
+        eq=peak=dd=0.
+        for r in arr:eq+=r;peak=max(peak,eq);dd=max(dd,peak-eq)
+        wins=sum(x for x in arr if x>0);loss=-sum(x for x in arr if x<0)
+        return dict(n=len(arr),r=round(eq,3),pf=round(wins/loss,3) if loss else None,dd=round(dd,3))
+    return dict(before=met(vals[0]),net=met(vals[1]),stress=met(vals[2]))
+
+def v16_state(d,q):
+    global V16_NEXT
+    d.executescript("""
+    CREATE TABLE IF NOT EXISTS v16_rates(coin TEXT,t INTEGER,rate REAL,PRIMARY KEY(coin,t));
+    CREATE TABLE IF NOT EXISTS v16_pages(coin TEXT,start INTEGER,end INTEGER,n INTEGER,PRIMARY KEY(coin,start,end));
+    CREATE TABLE IF NOT EXISTS v16_context(coin TEXT,t INTEGER,funding REAL,oi REAL,mark REAL,premium REAL,PRIMARY KEY(coin,t));
+    CREATE TABLE IF NOT EXISTS v16_first(id TEXT PRIMARY KEY,body TEXT);
+    """)
+    now=int(time.time()*1000);end=now-now%V16_H
+    errors=[]
+    if time.monotonic()>=V16_NEXT:
+        V16_NEXT=time.monotonic()+45
+        # Backfill newest 500-hour block first; no lookahead, no rate imputation.
+        for c in V15_COINS:
+            bounds=d.execute("SELECT MIN(t),MAX(t) FROM v15_bars WHERE coin=?",(c,)).fetchone()
+            if bounds[0] is None:continue
+            earliest=bounds[0];latest=bounds[1]
+            lower,upper=d.execute("SELECT MIN(t),MAX(t) FROM v16_rates WHERE coin=?",(c,)).fetchone()
+            if upper is None:start=max(earliest,latest-479*V16_H);stop=latest+120000
+            elif upper<latest:start=upper+V16_H;stop=min(latest,start+479*V16_H)+120000
+            elif lower>earliest:start=max(earliest,lower-480*V16_H);stop=lower-1
+            else:continue
+            # Recorded page boundaries avoid an endless retry on missing edge hours.
+            if d.execute("SELECT 1 FROM v16_pages WHERE coin=? AND start=? AND end=?",(c,start,stop)).fetchone():
+                errors.append(c+": incomplete edge");continue
+            try:
+                n=v16_fetch(d,c,start,stop)
+                d.execute("INSERT OR IGNORE INTO v16_pages VALUES(?,?,?,?)",(c,start,stop,n));d.commit()
+            except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError) as exc:
+                errors.append(c+": "+str(exc)[:80])
+                if isinstance(exc,HTTPError) and exc.code==429:V16_NEXT=time.monotonic()+180;break
+        # Record real-time open interest and predicted funding for future research.
+        try:
+            meta,ctx=ody_info(dict(type="metaAndAssetCtxs"))
+            sample=now-now%300000
+            for a,x in zip(meta["universe"],ctx):
+                c=a["name"]
+                if c not in V15_COINS:continue
+                try:
+                    v=tuple(float(x[k]) for k in ("funding","openInterest","markPx","premium"))
+                    if all(math.isfinite(z) for z in v) and v[1]>=0 and v[2]>0:
+                        d.execute("INSERT OR IGNORE INTO v16_context VALUES(?,?,?,?,?,?)",(c,sample,*v))
+                except (KeyError,ValueError,TypeError):continue
+            d.commit()
+        except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError,KeyError) as exc:errors.append("context: "+str(exc)[:80])
+    feeds=[];data={};rates={}
+    for c in V15_COINS:
+        data[c]={x[0]:tuple(x) for x in d.execute("SELECT t,o,h,l,c,v FROM v15_bars WHERE coin=? ORDER BY t",(c,))}
+        rates[c]=dict(d.execute("SELECT t,rate FROM v16_rates WHERE coin=? ORDER BY t",(c,)).fetchall())
+        matched=sum(t in rates[c] for t in data[c])
+        latest=d.execute("SELECT t,funding,oi,mark,premium FROM v16_context WHERE coin=? ORDER BY t DESC LIMIT 1",(c,)).fetchone()
+        feeds.append(dict(coin=c,price_rows=len(data[c]),matched=matched,rate_rows=len(rates[c]),context_count=d.execute("SELECT COUNT(*) FROM v16_context WHERE coin=?",(c,)).fetchone()[0],context=dict(t=latest[0],funding=latest[1],oi=latest[2],mark=latest[3],premium=latest[4]) if latest else None))
+    common=sorted(set.intersection(*(set(data[c]) for c in V15_COINS),*(set(rates[c]) for c in V15_COINS)))
+    # Use most recent contiguous joint sample. Any missing hour breaks the window.
+    times=[]
+    for t in common:
+        if times and t!=times[-1]+V16_H:times=[]
+        times.append(t)
+    n=len(times);models=[]
+    if n>=1000:
+        key=(times[0],times[-1],n)
+        if V16_CACHE.get("key")==key:models=V16_CACHE["models"]
+        else:
+            b={c:[data[c][t] for t in times] for c in V15_COINS}
+            f={c:v15_features(b[c],V16_H) for c in V15_COINS}
+            for rule in V16_RULES:
+                sig=v16_signals(b,f,rates,rule)
+                train=v16_replay(b,rates,sig,0,n//2);valid=v16_replay(b,rates,sig,n//2,3*n//4);test=v16_replay(b,rates,sig,3*n//4,n)
+                screen=n>=4000 and train["net"]["n"]>=20 and min(valid["net"]["n"],test["net"]["n"])>=15 and all(x["net"]["r"]>0 and x["stress"]["r"]>0 for x in (train,valid,test)) and min(valid["net"]["pf"] or 0,test["net"]["pf"] or 0)>=1.25
+                models.append(dict(rule=rule,train=train,validation=valid,test=test,screen=screen))
+            V16_CACHE.update(key=key,models=models)
+            if n>=4000:d.execute("INSERT OR IGNORE INTO v16_first VALUES('baseline',?)",(json.dumps(dict(start=times[0],end=times[-1],n=n,models=models)),));d.commit()
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,errors=errors,matched_contiguous=n,models=models,screened=sum(m["screen"] for m in models),costs=v16_costs(q),limitations="Funding history from Hyperliquid; funding settlement approximated by hourly opens; no actual trust.trade fees. Context snapshots are newly collected, no historic open interest backtest. Partial funding tests are provisional; no signal promotion.")
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -2626,10 +2800,14 @@ def quant_main():
         except Exception as exc:
             d.rollback();odyssey["quant15"]=dict(mode="RESEARCH_ONLY",error=type(exc).__name__)
             print("quant15 error "+type(exc).__name__,flush=True)
+        try:odyssey["quant16"]=v16_state(d,odyssey.get("quant15",{}))
+        except Exception as exc:
+            d.rollback();odyssey["quant16"]=dict(mode="RESEARCH_ONLY",error=type(exc).__name__)
+            print("quant16 error "+type(exc).__name__,flush=True)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-15.1"
+    old["version"]="quant-16.0"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
