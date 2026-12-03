@@ -2240,7 +2240,7 @@ def fast_analyze(b,coin,tf):
             hits.append(dict(rule=rule,side="SHORT" if side<0 else "LONG",risk=risk,reference=b[-1][4],close=b[-1][0]+step,screen=screen))
     return dict(coin=coin,tf=tf,candles=len(b),close=b[-1][0]+step,models=models,hits=hits,state="RESEARCH",ret3_pct=round(q["ret3"]*100,3),ret12_pct=round(q["ret12"]*100,3),vol=round(q["vol"],2),trend="DOWN" if q["ema"]<q["slow"] else "UP")
 
-def fast_observe(d,item,now):
+def fast_observe(d,item,now,allow_new=True):
     # Every detected research trigger gets its own prospective simulation.
     # No historical trade is inserted into this journal.
     coin=item["coin"];tf=item["tf"];step=FAST_STEPS[tf]
@@ -2256,7 +2256,7 @@ def fast_observe(d,item,now):
         trade=fast_trade(rows,0,-1 if h["side"]=="SHORT" else 1,h["risk"],step,.0025)
         if trade is None:d.execute("UPDATE fast14_events SET state='DATA_GAP' WHERE id=?",(e["id"],));continue
         d.execute("UPDATE fast14_events SET state='SETTLED',net_r=? WHERE id=?",(trade[0],e["id"]))
-    if item.get("state")!="RESEARCH" or now-item.get("close",0)>=step:return
+    if not allow_new or item.get("state")!="RESEARCH" or now-item.get("close",0)>=step:return
     for h in item["hits"]:
         if d.execute("SELECT 1 FROM fast14_events WHERE coin=? AND tf=? AND rule=? AND state='PENDING'",(coin,tf,h["rule"])).fetchone():continue
         # First complete bar beginning strictly after actual detection.
@@ -2282,7 +2282,8 @@ def fast_state(d,odyssey):
         FAST_NEXT=time.monotonic()+25
         attempts={(x["coin"],x["tf"]):x["attempt"] for x in d.execute("SELECT coin,tf,attempt FROM fast14_status")}
         batch=[]
-        for tf,limit in (("1m",1),("5m",3)):
+        warm_1m=all(d.execute("SELECT 1 FROM fast14_bars WHERE coin=? AND tf='1m' LIMIT 1",(c,)).fetchone() for c in FAST_FIXED)
+        for tf,limit in (("1m",3 if warm_1m else 1),("5m",3)):
             batch+=sorted([x for x in work if x[1]==tf],key=lambda x:attempts.get(x,0))[:limit]
         for coin,tf in batch:
             now=int(time.time()*1000);step=FAST_STEPS[tf];end=now-now%step
@@ -2302,7 +2303,7 @@ def fast_state(d,odyssey):
                         b.append(tuple(x))
                     item=fast_analyze(b,coin,tf)
                 item["received_ms"]=now
-                fast_observe(d,item,int(time.time()*1000))
+                fast_observe(d,item,int(time.time()*1000),(coin,tf) in universe)
                 d.execute("INSERT OR REPLACE INTO fast14_status VALUES(?,?,?,?,NULL)",(coin,tf,now,json.dumps(item)))
             except (HTTPError,URLError,TimeoutError,OSError,ValueError,TypeError) as exc:
                 d.execute("INSERT OR IGNORE INTO fast14_status VALUES(?,?,?,NULL,NULL)",(coin,tf,now))
