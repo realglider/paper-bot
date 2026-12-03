@@ -2127,7 +2127,7 @@ def telegram_state(d,odyssey):
         row18=d.execute("SELECT state FROM tg_requested_test_v18 WHERE k=? AND id=?",(ident,test18)).fetchone()
         status["requested_test_v18"]=row18[0] if row18 else "PENDING"
         a18=odyssey.get("adaptive18",{})
-        if not row18 and a18.get("profile_ready",0)>=odyssey["scanner"]["crypto_count"] and a18.get("book_ready",0)>=10 and len(a18.get("feeds",[]))>=3:
+        if not row18 and a18.get("profile_ready",0)>=odyssey["scanner"]["crypto_count"] and a18.get("book_ready",0)>=5 and len(a18.get("feeds",[]))>=3:
             d.execute("INSERT INTO tg_requested_test_v18 VALUES(?,?,'ATTEMPTED',?)",(ident,test18,int(time.time()*1000)));d.commit()
             try:
                 sample=dict(coin="TEST",label="TEST-COIN",side="LONG",strategy="utc_opening_range",reference=100.,stop=99.,target=102.5,sz_decimals=3,expires_ms=int(time.time()*1000)+900000,source_max_leverage=20)
@@ -2821,36 +2821,36 @@ def v18_contiguous(rows,step):
     return b
 
 def v18_features(b,btc,coin,step):
-    # All classifications depend only on data available at the signal close.
-    day=86400000//step;h=3600000//step
-    n=len(b);out=[None]*n
+    # Rolling sufficient statistics; each window ends before the current return.
+    day=86400000//step;n=len(b);out=[None]*n
     rr=[0.]+[math.log(b[i][4]/b[i-1][4]) for i in range(1,n)]
     br=[btc.get(x[0]) for x in b]
-    pxvol=[x[4]*x[5] for x in b]
-    prefix=[0.]
-    for x in pxvol:prefix.append(prefix[-1]+x)
+    prefix=[[0.] for _ in range(7)]
+    for i,r in enumerate(rr):
+        x=br[i] if br[i] is not None else 0.
+        vals=(r,r*r,x,x*x,r*x,0. if br[i] is not None else 1.,b[i][4]*b[i][5])
+        for p,v in zip(prefix,vals):p.append(p[-1]+v)
     f=ody_features(b) if step==ODY_STEP else None
     ff=fast_features(b)
     for i in range(max(day,101),n):
         q=ff[i];r=rr[i];p=b[i][4]
         if q is None or q["atr"]<=0:continue
-        sample=rr[i-day:i];vol=statistics.pstdev(sample)
-        past=br[i-day:i]
+        sy,syy,sx,sxx,sxy,missing,_=(pfx[i]-pfx[i-day] for pfx in prefix)
+        mu=sy/day;var_y=max(0.,syy/day-mu*mu);vol=math.sqrt(var_y)
         beta=corr=z=None
-        if br[i] is not None and all(x is not None for x in past):
-            mean=statistics.mean(past);var=sum((x-mean)**2 for x in past)
-            mu=statistics.mean(sample)
-            if var>1e-14:
-                cov=sum((x-mu)*(y-mean) for x,y in zip(sample,past))
-                beta=cov/var
-                corr=cov/max(math.sqrt(var*sum((x-mu)**2 for x in sample)),1e-12)
-                residual=[x-beta*y for x,y in zip(sample,past)]
-                z=(r-beta*br[i]-statistics.mean(residual))/max(statistics.pstdev(residual),.0004)
-        turnover=prefix[i+1]-prefix[i+1-day]
+        if br[i] is not None and missing==0:
+            mx=sx/day;var_x=max(0.,sxx/day-mx*mx)
+            if var_x>1e-14:
+                cov=sxy/day-mu*mx
+                beta=cov/var_x
+                corr=max(-1.,min(1.,cov/max(math.sqrt(var_x*var_y),1e-12)))
+                residual_var=max(0.,var_y-cov*cov/var_x)
+                z=(r-beta*br[i]-(mu-beta*mx))/max(math.sqrt(residual_var),.0004)
+        turnover=prefix[6][i+1]-prefix[6][i+1-day]
         liq="HIGH" if turnover>=250e6 else "MEDIUM" if turnover>=30e6 else "LOW"
         trend="TREND" if abs(q["ema"]/q["slow"]-1)>=max(.003,2.0*vol) else "RANGE"
         shock=q["vol"]>=2.0 and abs(r)>=max(.004,2.5*vol) and (coin=="BTC" or z is not None and abs(z)>=2.5)
-        out[i]=dict(turnover=turnover,liquidity=liq,volatility=vol*math.sqrt(day)*100,vol_ratio=q["vol"],atr_pct=100*q["atr"]/p,beta=beta,corr=corr,residual_z=z,regime="SHOCK" if shock else trend,atr=q["atr"],ret=r,ema=q["ema"],slow=q["slow"],wick=q["wick"],top=q["top"],bottom=q["bottom"],legacy=f[i] if f else None)
+        out[i]=dict(turnover=turnover,liquidity=liq,volatility=vol*math.sqrt(day)*100,vol_ratio=q["vol"],atr_pct=100*q["atr"]/p,beta=beta,corr=corr,residual_z=z,regime="SHOCK" if shock else trend,atr=q["atr"],ret=r,ema=q["ema"],slow=q["slow"],wick=q["wick"],top=q["top"],bottom=q["bottom"])
     return out,f
 
 def v18_hit(b,fs,legacy,i,rule,coin,step):
@@ -3032,7 +3032,7 @@ def v18_state(d,ody):
             if close and (not row or row[0]!=close):work.append((row[0] if row else 0,c,tf,step,close))
     # Favor first coverage, then oldest model.
     btc_cache={}
-    for _,c,tf,step,close in sorted(work,key=lambda x:x[0])[:5]:
+    for _,c,tf,step,close in sorted(work,key=lambda x:(x[0]!=0,x[2]!="15m",x[0]))[:5]:
         if tf=="15m":sql="SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t";args=(c,);btc_args=("BTC",)
         else:sql="SELECT t,o,h,l,c,v FROM fast14_bars WHERE coin=? AND tf='5m' ORDER BY t";args=(c,);btc_args=("BTC",)
         if tf not in btc_cache:
@@ -3075,7 +3075,8 @@ def v18_state(d,ody):
     for c in ody["scanner"]["setups"]:
         p=by_coin[c["coin"]];book=p["book"];size=c.get("sizing",{}).get("order",0)
         cap=3.1 if ":" in c["coin"] else 6.0
-        if not book or not book["fresh"] or int(time.time()*1000)-book["t"]>90000:reason="BOOK_STALE"
+        if c["expires_ms"]<=int(time.time()*1000):reason="EXPIRED"
+        elif not book or not book["fresh"] or int(time.time()*1000)-book["t"]>90000:reason="BOOK_STALE"
         elif book["notional"]<size or book["buy_bps"] is None or book["sell_bps"] is None:reason="DEPTH_INSUFFICIENT"
         elif max(book["buy_bps"],book["sell_bps"])>cap:reason="EXECUTION_COST_HIGH"
         elif abs(book["mid"]-c["reference"])>.25*abs(c["reference"]-c["stop"]):reason="PRICE_MOVED"
@@ -3087,7 +3088,7 @@ def v18_state(d,ody):
     news=[dict(id=x[0],coin=x[1],source=x[2],headline=x[3],published=x[4],seen=x[5],fresh=bool(x[6])) for x in d.execute("SELECT id,coin,source,title,published,seen,fresh FROM v18_news ORDER BY seen DESC,published DESC LIMIT 16")]
     feeds=[dict(source=x[0],t=x[1],n=x[2],error=x[3]) for x in d.execute("SELECT source,t,n,error FROM v18_news_feed")]
     reactions=[dict(coin=x[0],minutes=x[1],n=x[2],avg_return=x[3],mean_abs=x[4]) for x in d.execute("SELECT coin,horizon,COUNT(*),AVG(ret),AVG(ABS(ret)) FROM v18_event_returns GROUP BY coin,horizon")]
-    return dict(mode="RESEARCH_PLUS_LIVE_LIQUIDITY_GUARD",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. No new model automatically promoted.")
+    return dict(mode="RESEARCH_PLUS_LIVE_LIQUIDITY_GUARD",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. All adaptive replays use a fixed 2R target; router is not a replay of the exact old exits. No new model automatically promoted.")
 
 
 def quant_main():
