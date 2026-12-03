@@ -2496,7 +2496,7 @@ def v15_pick(b,f,i,rule,step):
             if shock<=-.012 and gap<=-.009 and bt["r1"]<=0 and q["r1"]<0:side=-1
             score=abs(gap)/q["scale"]
         elif rule=="relative_strength":
-            if i%(4*h):continue
+            if (t+step)%14400000:continue
             rel=q["r24"]-market
             if market>=.01 and rel>=.006 and trend>0:side=1
             if market<=-.01 and rel<=-.006 and trend<0:side=-1
@@ -2548,7 +2548,7 @@ def v15_analyze(d,tf,now):
     result=dict(tf=tf,state="RESEARCH",close=close,start=times[0],candles=n,models=models)
     V15_CACHE[tf]=result
     # Freeze first evaluation so rolling-window improvements cannot overwrite initial results.
-    d.execute("INSERT OR IGNORE INTO v15_initial VALUES(?,?,?)",(tf,now,json.dumps(result)));d.commit()
+    d.execute("INSERT OR IGNORE INTO v15_initial_v2 VALUES(?,?,?)",(tf,now,json.dumps(result)));d.commit()
     return result
 
 def v15_state(d):
@@ -2556,7 +2556,7 @@ def v15_state(d):
     d.executescript("""
     CREATE TABLE IF NOT EXISTS v15_bars(coin TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(coin,t));
     CREATE TABLE IF NOT EXISTS v15_import(coin TEXT PRIMARY KEY,attempt INTEGER,error TEXT);
-    CREATE TABLE IF NOT EXISTS v15_initial(tf TEXT PRIMARY KEY,created INTEGER,body TEXT);
+    CREATE TABLE IF NOT EXISTS v15_initial_v2(tf TEXT PRIMARY KEY,created INTEGER,body TEXT);
     """)
     now=int(time.time()*1000);step=3600000
     if time.monotonic()>=V15_NEXT:
@@ -2579,7 +2579,7 @@ def v15_state(d):
         d.commit()
     results=[v15_analyze(d,tf,now) for tf in ("15m","1h")]
     feeds=[dict(coin=c,candles=d.execute("SELECT COUNT(*) FROM v15_bars WHERE coin=?",(c,)).fetchone()[0],error=next((x[0] for x in d.execute("SELECT error FROM v15_import WHERE coin=?",(c,))),None)) for c in V15_COINS]
-    initial={x[0]:json.loads(x[1]) for x in d.execute("SELECT tf,body FROM v15_initial")}
+    initial={x[0]:json.loads(x[1]) for x in d.execute("SELECT tf,body FROM v15_initial_v2")}
     return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,results=results,initial=initial,screened=sum(m["screen"] for q in results for m in q["models"]),limitations="Fixed BTC/ETH/SOL basket; 50/25/25 chronological splits; next-open entry, one position per model, 8h maximum hold, 2R target; assumed 0.1% per side and 0.25% stress plus 0.02% carry. Short rolling samples, no independent validation, no live orders or notifications.")
 
 
@@ -2629,7 +2629,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-15.0"
+    old["version"]="quant-15.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
