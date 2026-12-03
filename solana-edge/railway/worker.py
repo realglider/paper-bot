@@ -2016,6 +2016,8 @@ def tg_call(token,method,payload):
     except (URLError,TimeoutError,OSError,ValueError):
         raise RuntimeError("Telegram request failed") from None
 ALERT_RISK_USD=37.5
+ALERT_MIN_PROFIT_USD=50.0
+ALERT_MIN_NET_RR=1.5
 ALERT_MARGIN_CAP=1000.
 ALERT_MARGIN_TARGET=500.
 ALERT_NOTIONAL_CAP=10000.
@@ -2040,10 +2042,10 @@ def tg_size(c):
         # public-market proxy; live trust.trade leverage must be checked.
         cap=min(20,max(1,int(c.get("source_max_leverage") or 1)),int(1/(abs(entry-stop)/entry+R13_MAINT+R13_BUFFER)))
         if cap<1:return None
-        risk_budget=5.0 if c.get("adaptive_live") else ALERT_RISK_USD
+        risk_budget=ALERT_RISK_USD
         qty=math.floor(min(risk_budget/loss,ALERT_NOTIONAL_CAP/entry,ALERT_MARGIN_CAP*cap/entry)*qs)/qs
         order=qty*entry
-        if qty<=0 or order<10 or gain<=0:return None
+        if qty<=0 or order<10 or qty*gain<ALERT_MIN_PROFIT_USD or gain/loss<ALERT_MIN_NET_RR:return None
         lev=min(cap,max(1,math.ceil(order/ALERT_MARGIN_TARGET)))
         margin=order/lev
         if margin>ALERT_MARGIN_CAP+1e-8:return None
@@ -2991,17 +2993,23 @@ def v18_state(d,ody):
     markets={m["coin"]:m for m in ody["markets"]}
     coins=list(markets);crypto=[c for c in coins if ":" not in c]
     # Prioritize actual current signal candidates, then the least recently sampled books.
-    priority=[c["coin"] for c in ody["scanner"]["setups"]]
+    book_sizes={c["coin"]:c["sizing"]["order"] for c in ody["scanner"]["setups"]}
     for row in d.execute("SELECT body FROM v18_models"):
         cached=json.loads(row[0]);c=cached.get("coin")
-        if c in markets and any(m.get("candidate") and m["candidate"]["expires_ms"]>now for m in cached.get("models",[])):priority.append(c)
+        if c not in markets:continue
+        market=markets[c]
+        for model in cached.get("models",[]):
+            hit=model.get("candidate")
+            if not hit or hit["expires_ms"]<=now:continue
+            sizing=tg_size(dict(hit,sz_decimals=market["sz_decimals"],source_max_leverage=market.get("source_max_leverage",1)))
+            if sizing:book_sizes[c]=max(book_sizes.get(c,0),sizing["order"])
     if time.monotonic()>=V18_BOOK_NEXT:
         V18_BOOK_NEXT=time.monotonic()+25
         attempts=dict(d.execute("SELECT coin,t FROM v18_book_attempt"))
-        batch=list(dict.fromkeys(priority+sorted(coins,key=lambda c:attempts.get(c,0))))[:4]
+        batch=list(dict.fromkeys(list(book_sizes)+sorted(coins,key=lambda c:attempts.get(c,0))))[:4]
         for c in batch:
             try:
-                size=next((x.get("sizing",{}).get("order",1000.) for x in ody["scanner"]["setups"] if x["coin"]==c),1000.)
+                size=book_sizes.get(c,1000.)
                 book=v18_book(c,max(1000.,size))
                 d.execute("INSERT OR REPLACE INTO v18_books VALUES(?,?,?)",(c,book["t"],json.dumps(book)))
                 d.execute("INSERT OR REPLACE INTO v18_book_attempt VALUES(?,?,NULL)",(c,now))
@@ -3117,7 +3125,7 @@ def v18_state(d,ody):
     news=[dict(id=x[0],coin=x[1],source=x[2],headline=x[3],published=x[4],seen=x[5],fresh=bool(x[6])) for x in d.execute("SELECT id,coin,source,title,published,seen,fresh FROM v18_news ORDER BY seen DESC,published DESC LIMIT 16")]
     feeds=[dict(source=x[0],t=x[1],n=x[2],error=x[3]) for x in d.execute("SELECT source,t,n,error FROM v18_news_feed")]
     reactions=[dict(coin=x[0],minutes=x[1],n=x[2],avg_return=x[3],mean_abs=x[4]) for x in d.execute("SELECT coin,horizon,COUNT(*),AVG(ret),AVG(ABS(ret)) FROM v18_event_returns GROUP BY coin,horizon")]
-    return dict(mode="EXPERIMENTAL_LIVE_MANUAL",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,experimental_models=sum(bool(x.get("experimental")) for m in models if m.get("live_version")==181 for x in m["models"]),experimental_eligible=[dict(coin=m["coin"],tf=m["tf"],rule=x["rule"],train=x["train"],validation=x["validation"],test=x["test"],stress_test=x["stress_test"]) for m in models if m.get("live_version")==181 for x in m["models"] if x.get("experimental")],live_candidates=len(adaptive),live_setups=sum(bool(c.get("adaptive_live")) for c in kept),risk_budget_usd=5.,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. All adaptive replays use a fixed 2R target; router is not a replay of the exact old exits. Experimental manual alerts require positive train/validation/test and stress validation/test, >=8/3/5 trades, test PF >=1.2. Small sample, selection bias; not a validated edge. Max modeled risk $5 per new alert; no account or portfolio access.")
+    return dict(mode="EXPERIMENTAL_LIVE_MANUAL",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,experimental_models=sum(bool(x.get("experimental")) for m in models if m.get("live_version")==181 for x in m["models"]),experimental_eligible=[dict(coin=m["coin"],tf=m["tf"],rule=x["rule"],train=x["train"],validation=x["validation"],test=x["test"],stress_test=x["stress_test"]) for m in models if m.get("live_version")==181 for x in m["models"] if x.get("experimental")],live_candidates=len(adaptive),live_setups=sum(bool(c.get("adaptive_live")) for c in kept),risk_budget_usd=ALERT_RISK_USD,min_target_profit_usd=ALERT_MIN_PROFIT_USD,min_net_rr=ALERT_MIN_NET_RR,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. All adaptive replays use a fixed 2R target; router is not a replay of the exact old exits. Experimental manual alerts require positive train/validation/test and stress validation/test, >=8/3/5 trades, test PF >=1.2. Small sample, selection bias; not a validated edge. Manual alerts use the published risk budget and minimum net target and reward/risk; no account or portfolio access.")
 
 
 def quant_main():
@@ -3150,7 +3158,7 @@ def quant_main():
             c["sizing"]=z;setups.append(c)
         odyssey["scanner"]["setups"]=setups
         odyssey["cost17"]=dict(source="https://help.upcomers.com/en/articles/16759717-fees-and-how-your-order-fills",crypto=dict(maker=.00015,taker=.0004,execution_allowance=.0002,base=ODY_BASE,stress=ODY_STRESS),index=dict(maker=.00003,taker=.00009,execution_allowance=.00005,base=.00014,stress=.0004),carry_allowance=ODY_CARRY,forward_journals="unchanged historical cost assumptions",sizing="stress costs")
-        odyssey["alert_profile"]=dict(mode="EXPERIMENTAL_MANUAL",risk_budget_usd=ALERT_RISK_USD,reference_capital_usd=5000,max_leverage=20,margin_cap_usd=ALERT_MARGIN_CAP,margin_target_usd=ALERT_MARGIN_TARGET,notional_cap_usd=ALERT_NOTIONAL_CAP,automatic_orders=False,sizing_example=tg_size(dict(reference=100.,stop=99.,target=102.5,side="LONG",sz_decimals=3,source_max_leverage=20)))
+        odyssey["alert_profile"]=dict(mode="EXPERIMENTAL_MANUAL",risk_budget_usd=ALERT_RISK_USD,min_target_profit_usd=ALERT_MIN_PROFIT_USD,min_net_rr=ALERT_MIN_NET_RR,reference_capital_usd=5000,max_leverage=20,margin_cap_usd=ALERT_MARGIN_CAP,margin_target_usd=ALERT_MARGIN_TARGET,notional_cap_usd=ALERT_NOTIONAL_CAP,automatic_orders=False,sizing_example=tg_size(dict(reference=100.,stop=99.,target=102.5,side="LONG",sz_decimals=3,source_max_leverage=20)))
         try:odyssey["adaptive18"]=v18_state(d,odyssey)
         except Exception as exc:
             d.rollback();odyssey["adaptive18"]=dict(mode="ERROR",error=type(exc).__name__)
