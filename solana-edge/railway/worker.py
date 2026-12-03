@@ -2040,13 +2040,14 @@ def tg_size(c):
         # public-market proxy; live trust.trade leverage must be checked.
         cap=min(20,max(1,int(c.get("source_max_leverage") or 1)),int(1/(abs(entry-stop)/entry+R13_MAINT+R13_BUFFER)))
         if cap<1:return None
-        qty=math.floor(min(ALERT_RISK_USD/loss,ALERT_NOTIONAL_CAP/entry,ALERT_MARGIN_CAP*cap/entry)*qs)/qs
+        risk_budget=5.0 if c.get("adaptive_live") else ALERT_RISK_USD
+        qty=math.floor(min(risk_budget/loss,ALERT_NOTIONAL_CAP/entry,ALERT_MARGIN_CAP*cap/entry)*qs)/qs
         order=qty*entry
         if qty<=0 or order<10 or gain<=0:return None
         lev=min(cap,max(1,math.ceil(order/ALERT_MARGIN_TARGET)))
         margin=order/lev
         if margin>ALERT_MARGIN_CAP+1e-8:return None
-        return dict(entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec,leverage=lev,margin_usd=margin,margin_pct=100*margin/5000,net_rr=gain/loss,source_max_leverage=cap,risk_budget_usd=ALERT_RISK_USD)
+        return dict(entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec,leverage=lev,margin_usd=margin,margin_pct=100*margin/5000,net_rr=gain/loss,source_max_leverage=cap,risk_budget_usd=risk_budget)
     except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):return None
 def tg_message(c,z):
     def fmt(x,n):
@@ -2055,7 +2056,7 @@ def tg_message(c,z):
     expires=dt.datetime.fromtimestamp(c["expires_ms"]/1000,dt.timezone.utc).strftime("%H:%M UTC")
     margin_line="Modellhebel: "+str(z["leverage"])+"x | Margin: "+fmt(z["margin_usd"],2)+" $ ("+fmt(z["margin_pct"],2)+" %)"
     return "\n".join([
-        "ODYSSEY QUANT V18 | LIVE-SIGNAL",
+        "ODYSSEY QUANT V18.1 | EXPERIMENTELLER LIVE-TRADE" if c.get("adaptive_live") else "ODYSSEY QUANT V18.1 | LIVE-SIGNAL",
         "",
         ("🟢 LONG" if c["side"]=="LONG" else "🔴 SHORT")+" "+label+" | "+fmt(z["pct"],3)+" %",
         "Entry: "+fmt(z["entry"],z["n"])+" $",
@@ -2068,7 +2069,8 @@ def tg_message(c,z):
         "Modellgewinn am Ziel: "+fmt(z["profit"],2)+" $",
         "Netto-CRV: "+fmt(z["net_rr"],2)+":1",
         "",
-        name+" | Gültig bis "+expires,
+        name+" | "+c.get("tf","15m")+" | Gültig bis "+expires,
+        ("Max. Modell-Haltedauer: "+str(c["hold_minutes"])+" min | "+str(c["test_trades"])+" Test-Trades | kleiner Live-Test, nicht validiert." if c.get("adaptive_live") else ""),
         "Echte Marktdaten, manuelle Ausführung. Strategie nicht unabhängig validiert. Kein Kontozugriff: Kurs, Hebel, Margin und Verlustlimits im Terminal prüfen. Prozent = Orderwert / 5.000 $.",
         "https://solana-edge-mobile.vercel.app",
         "https://trade.upcomers.com"
@@ -2146,7 +2148,9 @@ def telegram_state(d,odyssey):
         for c in scanner.get("setups",[]):
             ms=int(time.time()*1000);m=markets.get(c["coin"],{})
             if c["expires_ms"]<=ms or m.get("stale",True) or ms-m.get("quote_ms",0)>240000:continue
-            if abs(m.get("indicative_price",0)-c["reference"])>.25*abs(c["reference"]-c["stop"]):continue
+            quote=c.get("liquidity_check",{}).get("mid",0) if c.get("adaptive_live") else m.get("indicative_price",0)
+            if c.get("adaptive_live") and ms-c.get("liquidity_check",{}).get("book_ms",0)>90000:continue
+            if abs(quote-c["reference"])>.25*abs(c["reference"]-c["stop"]):continue
             z=c.get("sizing")
             if not z:continue
             if d.execute("SELECT 1 FROM tg_outbox_v1 WHERE k=? AND id=?",(ident,c["id"])).fetchone():continue
@@ -2913,9 +2917,15 @@ def v18_analyze(b,btc,coin,tf):
         train=v18_replay(b,hits,0,a,step,fee);valid=v18_replay(b,hits,a,z,step,fee);test=v18_replay(b,hits,z,n,step,fee)
         sv=v18_replay(b,hits,a,z,step,stress);st=v18_replay(b,hits,z,n,step,stress)
         screen=train["n"]>=20 and min(valid["n"],test["n"])>=15 and all(x["r"]>0 for x in (train,valid,test,sv,st)) and min(valid["pf"] or 0,test["pf"] or 0)>=1.25
-        models.append(dict(rule=rule,train=train,validation=valid,test=test,stress_validation=sv,stress_test=st,screen=screen,trigger=bool(hits[-1])))
+        experimental=train["n"]>=8 and valid["n"]>=3 and test["n"]>=5 and all(x["r"]>0 for x in (train,valid,test,sv,st)) and (test["pf"] or 0)>=1.2
+        hit=hits[-1];candidate=None
+        if hit and experimental:
+            side,risk,hold,selected=hit;ref=b[-1][4];close=b[-1][0]+step
+            if min(ref,ref-side*risk,ref+side*2*risk)>0:
+                candidate=dict(id=coin+":v18:"+tf+":"+rule+":"+str(close),coin=coin,strategy=rule,subrule=selected,side="LONG" if side>0 else "SHORT",reference=ref,stop=ref-side*risk,target=ref+side*2*risk,close_ms=close,expires_ms=close+step,tf=tf,hold_minutes=hold*step//60000,test_trades=test["n"],test_pf=test["pf"],test_r=test["r"],stress_r=st["r"],approved=False,adaptive_live=True)
+        models.append(dict(rule=rule,train=train,validation=valid,test=test,stress_validation=sv,stress_test=st,screen=screen,experimental=experimental,trigger=bool(hit),candidate=candidate))
     profile=dict(f[-1] or {});profile.pop("legacy",None)
-    return dict(coin=coin,tf=tf,candles=n,close=b[-1][0]+step,state="RESEARCH",profile=profile,models=models)
+    return dict(coin=coin,tf=tf,candles=n,close=b[-1][0]+step,state="RESEARCH",profile=profile,models=models,live_version=181)
 
 def v18_book(coin,notional=1000.):
     raw=ody_info(dict(type="l2Book",coin=coin))
@@ -2982,6 +2992,9 @@ def v18_state(d,ody):
     coins=list(markets);crypto=[c for c in coins if ":" not in c]
     # Prioritize actual current signal candidates, then the least recently sampled books.
     priority=[c["coin"] for c in ody["scanner"]["setups"]]
+    for row in d.execute("SELECT body FROM v18_models"):
+        cached=json.loads(row[0]);c=cached.get("coin")
+        if c in markets and any(m.get("candidate") and m["candidate"]["expires_ms"]>now for m in cached.get("models",[])):priority.append(c)
     if time.monotonic()>=V18_BOOK_NEXT:
         V18_BOOK_NEXT=time.monotonic()+25
         attempts=dict(d.execute("SELECT coin,t FROM v18_book_attempt"))
@@ -3028,8 +3041,9 @@ def v18_state(d,ody):
                 close=markets[c].get("close_ms",0)
             else:
                 x=d.execute("SELECT MAX(t) FROM fast14_bars WHERE coin=? AND tf='5m'",(c,)).fetchone()[0];close=x+step if x else 0
-            row=d.execute("SELECT close FROM v18_models WHERE coin=? AND tf=?",(c,tf)).fetchone()
-            if close and (not row or row[0]!=close):work.append((row[0] if row else 0,c,tf,step,close))
+            row=d.execute("SELECT close,body FROM v18_models WHERE coin=? AND tf=?",(c,tf)).fetchone()
+            old_version=json.loads(row[1]).get("live_version") if row else None
+            if close and (not row or row[0]!=close or old_version!=181):work.append((row[0] if row and old_version==181 else 0,c,tf,step,close))
     # Favor first coverage, then oldest model.
     btc_cache={}
     for _,c,tf,step,close in sorted(work,key=lambda x:(x[0]!=0,x[2]!="15m",x[0]))[:5]:
@@ -3072,6 +3086,21 @@ def v18_state(d,ody):
     # Existing experimentally screened signals remain manual; add a source-book
     # execution-cost guard. Book is a proxy, not the actual trust.trade venue.
     by_coin={p["coin"]:p for p in profiles};kept=[];blocked=[]
+    # Experimental manual alerts, one per coin. No unfiltered or expired signal.
+    adaptive=[]
+    for group in models:
+        m=markets.get(group["coin"],{})
+        if m.get("stale",True) or group.get("live_version")!=181 or not ody["scanner"]["rank_fresh"]:continue
+        for model in group["models"]:
+            hit=model.get("candidate")
+            if not hit or hit["expires_ms"]<=int(time.time()*1000):continue
+            c=dict(hit,label=m["label"],sz_decimals=m["sz_decimals"],source_max_leverage=m.get("source_max_leverage",1))
+            z=tg_size(c)
+            if z:c["sizing"]=z;adaptive.append(c)
+    adaptive.sort(key=lambda c:(-c["stress_r"],-c["test_trades"],c["coin"]))
+    used={c["coin"] for c in ody["scanner"]["setups"]}
+    for c in adaptive:
+        if c["coin"] not in used:ody["scanner"]["setups"].append(c);used.add(c["coin"])
     for c in ody["scanner"]["setups"]:
         p=by_coin[c["coin"]];book=p["book"];size=c.get("sizing",{}).get("order",0)
         cap=3.1 if ":" in c["coin"] else 6.0
@@ -3081,14 +3110,14 @@ def v18_state(d,ody):
         elif max(book["buy_bps"],book["sell_bps"])>cap:reason="EXECUTION_COST_HIGH"
         elif abs(book["mid"]-c["reference"])>.25*abs(c["reference"]-c["stop"]):reason="PRICE_MOVED"
         else:
-            c["liquidity_check"]=dict(spread_bps=book["spread_bps"],buy_bps=book["buy_bps"],sell_bps=book["sell_bps"],book_ms=book["t"])
+            c["liquidity_check"]=dict(spread_bps=book["spread_bps"],buy_bps=book["buy_bps"],sell_bps=book["sell_bps"],book_ms=book["t"],mid=book["mid"])
             kept.append(c);continue
         blocked.append(dict(coin=c["coin"],strategy=c["strategy"],reason=reason))
     ody["scanner"]["setups"]=kept
     news=[dict(id=x[0],coin=x[1],source=x[2],headline=x[3],published=x[4],seen=x[5],fresh=bool(x[6])) for x in d.execute("SELECT id,coin,source,title,published,seen,fresh FROM v18_news ORDER BY seen DESC,published DESC LIMIT 16")]
     feeds=[dict(source=x[0],t=x[1],n=x[2],error=x[3]) for x in d.execute("SELECT source,t,n,error FROM v18_news_feed")]
     reactions=[dict(coin=x[0],minutes=x[1],n=x[2],avg_return=x[3],mean_abs=x[4]) for x in d.execute("SELECT coin,horizon,COUNT(*),AVG(ret),AVG(ABS(ret)) FROM v18_event_returns GROUP BY coin,horizon")]
-    return dict(mode="RESEARCH_PLUS_LIVE_LIQUIDITY_GUARD",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. All adaptive replays use a fixed 2R target; router is not a replay of the exact old exits. No new model automatically promoted.")
+    return dict(mode="EXPERIMENTAL_LIVE_MANUAL",updated_ms=int(time.time()*1000),profiles=profiles,models=models,profile_ready=sum(bool(p.get("profile_close")) for p in profiles),book_ready=sum(bool(p["book"] and p["book"]["fresh"]) for p in profiles),model_count=sum(len(m["models"]) for m in models),screened=sum(x["screen"] for m in models for x in m["models"]),blocked=blocked,experimental_models=sum(bool(x.get("experimental")) for m in models if m.get("live_version")==181 for x in m["models"]),experimental_eligible=[dict(coin=m["coin"],tf=m["tf"],rule=x["rule"],train=x["train"],validation=x["validation"],test=x["test"],stress_test=x["stress_test"]) for m in models if m.get("live_version")==181 for x in m["models"] if x.get("experimental")],live_candidates=len(adaptive),live_setups=sum(bool(c.get("adaptive_live")) for c in kept),risk_budget_usd=5.,news=news,feeds=feeds,reactions=reactions,limitations="Book snapshots from Hyperliquid, not trust.trade. 15m adaptive router and 5m/15m residual shock models use past-only classifications and 50/25/25 splits; not independently validated. News matching is title-based, not causal or sentiment validation; only newly observed news enters forward reaction study. All adaptive replays use a fixed 2R target; router is not a replay of the exact old exits. Experimental manual alerts require positive train/validation/test and stress validation/test, >=8/3/5 trades, test PF >=1.2. Small sample, selection bias; not a validated edge. Max modeled risk $5 per new alert; no account or portfolio access.")
 
 
 def quant_main():
@@ -3146,7 +3175,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-18.0"
+    old["version"]="quant-18.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
