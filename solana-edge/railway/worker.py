@@ -2324,6 +2324,76 @@ def fast_state(d,odyssey):
     return dict(mode="RESEARCH_ONLY",updated_ms=now,breadth=dict(down=down,total=len(synced),expected=len(crypto)),legacy_raw=raw,legacy_setups=len(odyssey["scanner"]["setups"]),markets=markets,journal=journal,ready=sum(m["state"]=="RESEARCH" for m in markets),fresh=sum(not m["stale"] for m in markets),models=sum(len(m["models"]) for m in markets),screened=sum(mo["screen"] for m in markets for mo in m["models"]),hits=sum(len(m["hits"]) for m in markets),limitations="5m top-20 rotation, 1m BTC/ETH/SOL rotation; not tick streaming. Closed candles only, short rolling history, selection bias, independent paper observations not portfolio results. No real liquidation data. No order or Telegram alert from V14.")
 
 
+
+# V14.1: fixed major-coin basket, one hypothetical position at a time.
+# Separate from scanner setups and Telegram; no threshold fitting.
+B14_CORE=("BTC","ETH","SOL","XRP","DOGE")
+B14_CACHE={}
+B14_RULES=("breadth_follow","breadth_retest")
+def breadth14_pick(b,features,i,rule):
+    returns=[b[c][i][4]/b[c][i-4][4]-1 for c in B14_CORE]
+    trends=[features[c][i]["ema"]<features[c][i]["slow"] for c in B14_CORE]
+    if sum(trends)<4 or sum(x<0 for x in returns)<4:return None
+    median=statistics.median(returns)
+    if median>-.005:return None
+    possible=[]
+    for c in B14_CORE:
+        rows=b[c];q=features[c][i];t,o,h,l,px,v=rows[i];a=q["atr"]
+        if a<=0 or q["ema"]>=q["slow"]:continue
+        risk=max(1.8*a,.006*px)
+        if risk/px>.035:continue
+        if rule=="breadth_follow":
+            if median>-.01 or px>=q["bottom"] or q["vol"]<1.1 or q["ret3"]>-.005 or px>=o:continue
+        else:
+            if q["ret12"]>-.01 or rows[i-1][4]<=rows[i-3][4] or px>=rows[i-1][3] or q["vol"]<.8:continue
+        # Lowest recent return per unit of prior volatility.
+        possible.append((q["ret12"]/(a/px),c,risk))
+    if not possible:return None
+    _,c,risk=min(possible)
+    return c,risk
+
+def breadth14_replay(b,features,rule,start,end,fee):
+    i=max(60,start);vals=[];equity=peak=dd=0.;last=None;positive=negative=0
+    while i+17<=end:
+        hit=breadth14_pick(b,features,i,rule)
+        if hit:
+            coin,risk=hit;rows=b[coin]
+            if abs(rows[i+1][1]-rows[i][4])<=.5*risk:
+                trade=fast_trade(rows,i+1,-1,risk,ODY_STEP,fee,16)
+                if trade is not None:
+                    net,k=trade;vals.append(net);equity+=net;peak=max(peak,equity);dd=max(dd,peak-equity)
+                    positive+=net>0;negative+=net<0;last=rows[k][0]+ODY_STEP;i=k+1;continue
+        i+=1
+    wins=sum(x for x in vals if x>0);loss=-sum(x for x in vals if x<0)
+    return dict(n=len(vals),r=round(equity,3),pf=round(wins/loss,3) if loss>0 else None,drawdown_r=round(dd,3),wins=positive,losses=negative,last_exit=last)
+
+def breadth14_state(d,odyssey):
+    global B14_CACHE
+    ready={m["coin"]:m for m in odyssey["markets"] if not m.get("stale")}
+    if not all(c in ready for c in B14_CORE):return dict(state="WAITING",models=[],reason="Fixed five-coin basket incomplete")
+    closes={ready[c]["close_ms"] for c in B14_CORE}
+    if len(closes)!=1:return dict(state="WAITING",models=[],reason="Waiting for synchronized closes")
+    close=next(iter(closes))
+    if B14_CACHE.get("close")==close:return B14_CACHE
+    data={c:{x[0]:tuple(x) for x in d.execute("SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t",(c,))} for c in B14_CORE}
+    common=sorted(set.intersection(*(set(data[c]) for c in B14_CORE)))
+    times=[]
+    for t in common:
+        if times and t!=times[-1]+ODY_STEP:times=[]
+        times.append(t)
+    if len(times)<400 or times[-1]+ODY_STEP!=close:return dict(state="WAITING",models=[],reason="Insufficient synchronized history")
+    b={c:[data[c][t] for t in times] for c in B14_CORE}
+    fs={c:fast_features(b[c]) for c in B14_CORE};n=len(times);split=int(n*.6);models=[]
+    for rule in B14_RULES:
+        train=breadth14_replay(b,fs,rule,60,split,.001)
+        test=breadth14_replay(b,fs,rule,split,n,.001)
+        stress=breadth14_replay(b,fs,rule,split,n,.0025)
+        screen=train["n"]>=20 and test["n"]>=30 and train["r"]>0 and test["r"]>0 and (test["pf"] or 0)>=1.3 and stress["r"]>0
+        models.append(dict(rule=rule,train=train,test=test,stress=stress,screen=screen))
+    B14_CACHE=dict(state="RESEARCH",close=close,candles=n,basket=list(B14_CORE),models=models,limitations="Fixed current five-major basket, synchronized closed 15m bars, one hypothetical position at a time, next-open entry, 16-bar hold, costs assumed, historical test only.")
+    return B14_CACHE
+
+
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
     if not QARCHIVE.exists():
@@ -2359,10 +2429,13 @@ def quant_main():
         except Exception as exc:
             d.rollback();odyssey["fast14"]=dict(mode="RESEARCH_ONLY",error=type(exc).__name__)
             print("fast14 error "+type(exc).__name__,flush=True)
+        try:odyssey["fast14"]["breadth_models"]=breadth14_state(d,odyssey)
+        except Exception as exc:
+            odyssey["fast14"]["breadth_models"]=dict(state="ERROR",models=[],reason=type(exc).__name__)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-14.0"
+    old["version"]="quant-14.1"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
