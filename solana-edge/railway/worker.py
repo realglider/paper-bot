@@ -1523,7 +1523,13 @@ def carry_state(d):
 ODY_COINS=("BTC","ETH","SOL")
 ODY_STEP=900000
 ODY_RULES=("trend_break","recovery","efficiency_pullback","failed_breakout","compression_release","utc_opening_range")
-ODY_FEE=.0010  # assumed fee + spread/slippage per side, not account-specific
+ODY_FEE=.0004  # official Upcomers crypto taker fee, checked 2026-11-06
+ODY_SLIPPAGE=.0002  # assumed spread + slippage per side
+ODY_BASE=ODY_FEE+ODY_SLIPPAGE
+ODY_STRESS=.0010  # crypto taker plus 0.06% adverse execution per side
+def ody_cost(coin,stress=False):
+    if coin in ("xyz:GOLD","xyz:XYZ100","xyz:SP500"):return .0004 if stress else .00014
+    return ODY_STRESS if stress else ODY_BASE
 ODY_CARRY=.0002 # conservative estimated round-trip funding allowance
 ODY_NEXT=0.
 ODY_TURN=0
@@ -1762,8 +1768,8 @@ def risk13_replay(days,budget):
         if state!="INCOMPLETE":break
         if balance>=5350 and qualified>=2:state="MODEL_TARGET";break
     return dict(status=state,end_usd=round(balance,2),net_usd=round(balance-5000,2),trades=n,skips=skips,days=duration,qualifying_days=qualified,max_drawdown_usd=round(dd,2),worst_day_loss_usd=round(worst_day,2),max_margin_usd=round(margin_max,2))
-def risk13_model(b,split,rows,stress_rows,seed,eligible):
-    days=risk13_days(b,rows,ODY_FEE,split);stress=risk13_days(b,stress_rows,.0025,split)
+def risk13_model(b,split,rows,stress_rows,seed,eligible,fee=ODY_BASE,stress_fee=ODY_STRESS):
+    days=risk13_days(b,rows,fee,split);stress=risk13_days(b,stress_rows,stress_fee,split)
     # Conditional resampling, NOT a calibrated probability. Sample whole
     # consecutive three-day blocks incl. no-trade days. Day of entry accounting.
     paths=[]
@@ -1790,14 +1796,15 @@ def ody_analyze(b,coin,ts):
     # b has only closed candles, latest contiguous segment.
     if len(b)<400:return dict(coin=coin,status="INSUFFICIENT_HISTORY",candles=len(b),models=[],candidates=[])
     fs=ody_features(b);split=int(len(b)*.6);models=[];candidates=[]
+    fee=ody_cost(coin);stress_fee=ody_cost(coin,True)
     for rule in ODY_RULES:
-        train=ody_metrics(ody_test(b,fs,rule,100,split,ODY_FEE))
-        test_rows=ody_test(b,fs,rule,split,len(b),ODY_FEE)
+        train=ody_metrics(ody_test(b,fs,rule,100,split,fee))
+        test_rows=ody_test(b,fs,rule,split,len(b),fee)
         test=ody_metrics(test_rows)
-        challenge=ody_challenge(b,test_rows,ODY_FEE)
-        stress_rows=ody_test(b,fs,rule,split,len(b),.0025)
+        challenge=ody_challenge(b,test_rows,fee)
+        stress_rows=ody_test(b,fs,rule,split,len(b),stress_fee)
         stress=ody_metrics(stress_rows)
-        risk13=risk13_model(b,split,test_rows,stress_rows,coin+rule+str(b[-1][0]),test["trades"]>=20 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.3 and stress["net_r"]>0)
+        risk13=risk13_model(b,split,test_rows,stress_rows,coin+rule+str(b[-1][0]),test["trades"]>=20 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.3 and stress["net_r"]>0,fee,stress_fee)
         # Research only; current rotating history is not independent validation.
         review=(test["trades"]>=50 and train["net_r"]>0 and test["net_r"]>0 and (test["pf"] or 0)>=1.5 and stress["net_r"]>0)
         models.append(dict(strategy=rule,train=train,test=test,stress=stress,challenge=challenge,risk13=risk13,hold_minutes=ody_holding(rule)*15,review_candidate=review,approved=False))
@@ -1850,8 +1857,8 @@ def ody_forward(d,markets,ms):
         if exitp is None:
             if ms>start+(hold+4)*ODY_STEP:d.execute("UPDATE ody_forward_v1 SET state='DATA_GAP' WHERE id=?",(r["id"],))
             continue
-        qty=min(5/(risk+ODY_FEE*(entry+stop)+ODY_CARRY*entry),1000/entry)
-        pnl=qty*(side*(exitp-entry)-ODY_FEE*(entry+exitp)-ODY_CARRY*entry)
+        qty=min(5/(risk+.001*(entry+stop)+ODY_CARRY*entry),1000/entry)
+        pnl=qty*(side*(exitp-entry)-.001*(entry+exitp)-ODY_CARRY*entry)
         out=dict(entry=entry,exit=exitp,stop=stop,target=target,qty=qty,net_usd=round(pnl,4),reason=reason,closed_ms=end)
         d.execute("UPDATE ody_forward_v1 SET state='SETTLED',outcome=? WHERE id=?",(json.dumps(out),r["id"]))
     d.commit()
@@ -1937,13 +1944,13 @@ def odyssey_state(d):
                 d.execute("DELETE FROM ody_bars WHERE coin=? AND t<?",(coin,end-4500*ODY_STEP))
                 previous=d.execute("SELECT body FROM ody_status WHERE coin=?",(coin,)).fetchone()
                 result=json.loads(previous[0]) if previous and previous[0] else None
-                if not result or result.get("close_ms")!=closed[-1][1]+ODY_STEP or result.get("scanner_version")!=130:
+                if not result or result.get("close_ms")!=closed[-1][1]+ODY_STEP or result.get("scanner_version")!=170:
                     b=[]
                     for row in d.execute("SELECT t,o,h,l,c,v FROM ody_bars WHERE coin=? ORDER BY t",(coin,)):
                         row=tuple(row)
                         if b and row[0]!=b[-1][0]+ODY_STEP:b=[]
                         b.append(row)
-                    result=ody_analyze(b,coin,now);result["scanner_version"]=130
+                    result=ody_analyze(b,coin,now);result["scanner_version"]=170
                 result["indicative_price"]=data[-1][5];result["quote_ms"]=now
                 d.execute("INSERT OR REPLACE INTO ody_status VALUES(?,?,NULL,?)",(coin,json.dumps(result),now))
                 print(json.dumps({"odyssey_market":coin,"candles":result["candles"],"candidates":len(result["candidates"])}),flush=True)
@@ -1959,6 +1966,8 @@ def odyssey_state(d):
     for a in assets:
         coin=a["coin"];row=d.execute("SELECT * FROM ody_status WHERE coin=?",(coin,)).fetchone()
         item=json.loads(row["body"]) if row and row["body"] else dict(coin=coin,status="WAITING",models=[],candidates=[],candles=0)
+        if item.get("scanner_version")!=170:
+            item=dict(coin=coin,status="WAITING",models=[],candidates=[],candles=0)
         item["error"]=row["error"] if row else None
         item["stale"]=not item.get("quote_ms") or ms-item["quote_ms"]>240000 or bool(item["error"]) or not item.get("close_ms") or ms-item["close_ms"]>ODY_STEP+240000
         item["candidates"]=[x for x in item["candidates"] if not item["stale"] and x["expires_ms"]>ms]
@@ -1983,7 +1992,7 @@ def odyssey_state(d):
     for c in setups:
         if c["coin"] in seen:continue
         seen.add(c["coin"]);unique.append(c)
-    return dict(mode="RESEARCH_ONLY",markets=markets,forward=ody_forward(d,markets,ms),scanner=dict(assets=len(assets),crypto_count=sum(":" not in c for c in coins),extra_count=sum(":" in c for c in coins),ranked_ms=u.get("ranked_ms"),rank_error=u.get("error"),rank_fresh=ranked_fresh,screened_models=eligible,ready=sum(not m["stale"] and m["status"]=="RESEARCH" for m in markets),setups=unique,ranking="24h Hyperliquid notional turnover, Upcomers catalog intersection"),updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_FEE,carry_allowance=ODY_CARRY,limitations="Exploratory rolling history and multiple comparisons; no independent validation or account access. Catalog availability and fills must be checked in trust.trade.")
+    return dict(mode="RESEARCH_ONLY",markets=markets,forward=ody_forward(d,markets,ms),scanner=dict(assets=len(assets),crypto_count=sum(":" not in c for c in coins),extra_count=sum(":" in c for c in coins),ranked_ms=u.get("ranked_ms"),rank_error=u.get("error"),rank_fresh=ranked_fresh,screened_models=eligible,ready=sum(not m["stale"] and m["status"]=="RESEARCH" for m in markets),setups=unique,ranking="24h Hyperliquid notional turnover, Upcomers catalog intersection"),updated_at=dt.datetime.now(dt.timezone.utc).isoformat(),timeframe="15m",approved_signals=0,fee_per_side=ODY_BASE,carry_allowance=ODY_CARRY,limitations="Exploratory rolling history and multiple comparisons; no independent validation or account access. Catalog availability and fills must be checked in trust.trade.")
 
 
 # Telegram notifications: opt-in private-chat pairing, no trading commands.
@@ -2022,8 +2031,9 @@ def tg_size(c):
         stop=(math.floor(sl*scale) if side>0 else math.ceil(sl*scale))/scale
         target=(math.floor(tp*scale) if side>0 else math.ceil(tp*scale))/scale
         if min(entry,stop,target)<=0 or side*(entry-stop)<=0 or side*(target-entry)<=0:return None
-        loss=abs(entry-stop)+ODY_FEE*(entry+stop)+ODY_CARRY*entry
-        gain=side*(target-entry)-ODY_FEE*(entry+target)-ODY_CARRY*entry
+        fee=ody_cost(c.get("coin","BTC"),True)
+        loss=abs(entry-stop)+fee*(entry+stop)+ODY_CARRY*entry
+        gain=side*(target-entry)-fee*(entry+target)-ODY_CARRY*entry
         dec=max(0,min(8,int(c["sz_decimals"])))
         qs=10**dec
         # User-selected experimental risk profile. Source cap is only a
@@ -2215,9 +2225,9 @@ def fast_analyze(b,coin,tf):
     if len(b)<400:return dict(coin=coin,tf=tf,candles=len(b),models=[],hits=[],state="WARMUP")
     f=fast_features(b);q=f[-1];split=int(len(b)*.6);models=[];hits=[]
     for rule in FAST_RULES:
-        train=fast_replay(b,f,rule,60,split,step,.001)
-        test=fast_replay(b,f,rule,split,len(b),step,.001)
-        stress=fast_replay(b,f,rule,split,len(b),step,.0025)
+        train=fast_replay(b,f,rule,60,split,step,ODY_BASE)
+        test=fast_replay(b,f,rule,split,len(b),step,ODY_BASE)
+        stress=fast_replay(b,f,rule,split,len(b),step,ODY_STRESS)
         screen=train["n"]>=20 and test["n"]>=30 and train["r"]>0 and test["r"]>0 and (test["pf"] or 0)>=1.3 and stress["r"]>0
         models.append(dict(rule=rule,train=train,test=test,stress=stress,screen=screen))
         hit=fast_hit(b,f,len(b)-1,rule)
@@ -2282,12 +2292,12 @@ def fast_state(d,odyssey):
                 d.execute("DELETE FROM fast14_bars WHERE coin=? AND tf=? AND t<?",(coin,tf,end-4500*step))
                 old=d.execute("SELECT body FROM fast14_status WHERE coin=? AND tf=?",(coin,tf)).fetchone()
                 item=json.loads(old[0]) if old and old[0] else None
-                if not item or item.get("close")!=bars[-1][2]+step:
+                if not item or item.get("close")!=bars[-1][2]+step or item.get("cost_version")!=17:
                     b=[]
                     for x in d.execute("SELECT t,o,h,l,c,v FROM fast14_bars WHERE coin=? AND tf=? ORDER BY t",(coin,tf)):
                         if b and x[0]!=b[-1][0]+step:b=[]
                         b.append(tuple(x))
-                    item=fast_analyze(b,coin,tf)
+                    item=fast_analyze(b,coin,tf);item["cost_version"]=17
                 item["received_ms"]=now
                 fast_observe(d,item,int(time.time()*1000),(coin,tf) in universe)
                 d.execute("INSERT OR REPLACE INTO fast14_status VALUES(?,?,?,?,NULL)",(coin,tf,now,json.dumps(item)))
@@ -2301,6 +2311,7 @@ def fast_state(d,odyssey):
     for coin,tf in universe:
         row=d.execute("SELECT body,error FROM fast14_status WHERE coin=? AND tf=?",(coin,tf)).fetchone()
         item=json.loads(row[0]) if row and row[0] else dict(coin=coin,tf=tf,state="WAITING",models=[],hits=[],candles=0)
+        if item.get("cost_version")!=17:item=dict(coin=coin,tf=tf,state="WAITING",models=[],hits=[],candles=0)
         item["error"]=row[1] if row else None
         item["stale"]=bool(item["error"]) or now-item.get("close",0)>=FAST_STEPS[tf]
         if item["stale"]:item["hits"]=[]
@@ -2371,9 +2382,9 @@ def breadth14_state(d,odyssey):
     b={c:[data[c][t] for t in times] for c in B14_CORE}
     fs={c:fast_features(b[c]) for c in B14_CORE};n=len(times);split=int(n*.6);models=[]
     for rule in B14_RULES:
-        train=breadth14_replay(b,fs,rule,60,split,.001)
-        test=breadth14_replay(b,fs,rule,split,n,.001)
-        stress=breadth14_replay(b,fs,rule,split,n,.0025)
+        train=breadth14_replay(b,fs,rule,60,split,ODY_BASE)
+        test=breadth14_replay(b,fs,rule,split,n,ODY_BASE)
+        stress=breadth14_replay(b,fs,rule,split,n,ODY_STRESS)
         screen=train["n"]>=20 and test["n"]>=30 and train["r"]>0 and test["r"]>0 and (test["pf"] or 0)>=1.3 and stress["r"]>0
         models.append(dict(rule=rule,train=train,test=test,stress=stress,screen=screen))
     B14_CACHE=dict(state="RESEARCH",close=close,candles=n,basket=list(B14_CORE),models=models,limitations="Fixed current five-major basket, synchronized closed 15m bars, one hypothetical position at a time, next-open entry, 16-bar hold, costs assumed, historical test only.")
@@ -2538,17 +2549,17 @@ def v15_analyze(d,tf,now):
     a=n//2;z=3*n//4;models=[]
     for rule in V15_RULES:
         signals=[v15_pick(b,f,i,rule,step) for i in range(n)]
-        train=v15_replay(b,signals,0,a,step,.001)
-        validation=v15_replay(b,signals,a,z,step,.001)
-        test=v15_replay(b,signals,z,n,step,.001)
-        stress_v=v15_replay(b,signals,a,z,step,.0025)
-        stress_t=v15_replay(b,signals,z,n,step,.0025)
+        train=v15_replay(b,signals,0,a,step,ODY_BASE)
+        validation=v15_replay(b,signals,a,z,step,ODY_BASE)
+        test=v15_replay(b,signals,z,n,step,ODY_BASE)
+        stress_v=v15_replay(b,signals,a,z,step,ODY_STRESS)
+        stress_t=v15_replay(b,signals,z,n,step,ODY_STRESS)
         screen=train["n"]>=20 and min(validation["n"],test["n"])>=15 and all(x["r"]>0 for x in (train,validation,test,stress_v,stress_t)) and min(validation["pf"] or 0,test["pf"] or 0)>=1.25
         models.append(dict(rule=rule,train=train,validation=validation,test=test,stress_validation=stress_v,stress_test=stress_t,screen=screen))
     result=dict(tf=tf,state="RESEARCH",close=close,start=times[0],candles=n,models=models)
     V15_CACHE[tf]=result
     # Freeze first evaluation so rolling-window improvements cannot overwrite initial results.
-    d.execute("INSERT OR IGNORE INTO v15_initial_v2 VALUES(?,?,?)",(tf,now,json.dumps(result)));d.commit()
+    d.execute("INSERT OR IGNORE INTO v15_initial_v3 VALUES(?,?,?)",(tf,now,json.dumps(result)));d.commit()
     return result
 
 def v15_state(d):
@@ -2556,7 +2567,7 @@ def v15_state(d):
     d.executescript("""
     CREATE TABLE IF NOT EXISTS v15_bars(coin TEXT,t INTEGER,o REAL,h REAL,l REAL,c REAL,v REAL,PRIMARY KEY(coin,t));
     CREATE TABLE IF NOT EXISTS v15_import(coin TEXT PRIMARY KEY,attempt INTEGER,error TEXT);
-    CREATE TABLE IF NOT EXISTS v15_initial_v2(tf TEXT PRIMARY KEY,created INTEGER,body TEXT);
+    CREATE TABLE IF NOT EXISTS v15_initial_v3(tf TEXT PRIMARY KEY,created INTEGER,body TEXT);
     """)
     now=int(time.time()*1000);step=3600000
     if time.monotonic()>=V15_NEXT:
@@ -2579,8 +2590,8 @@ def v15_state(d):
         d.commit()
     results=[v15_analyze(d,tf,now) for tf in ("15m","1h")]
     feeds=[dict(coin=c,candles=d.execute("SELECT COUNT(*) FROM v15_bars WHERE coin=?",(c,)).fetchone()[0],error=next((x[0] for x in d.execute("SELECT error FROM v15_import WHERE coin=?",(c,))),None)) for c in V15_COINS]
-    initial={x[0]:json.loads(x[1]) for x in d.execute("SELECT tf,body FROM v15_initial_v2")}
-    return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,results=results,initial=initial,screened=sum(m["screen"] for q in results for m in q["models"]),limitations="Fixed BTC/ETH/SOL basket; 50/25/25 chronological splits; next-open entry, one position per model, 8h maximum hold, 2R target; assumed 0.1% per side and 0.25% stress plus 0.02% carry. Short rolling samples, no independent validation, no live orders or notifications.")
+    initial={x[0]:json.loads(x[1]) for x in d.execute("SELECT tf,body FROM v15_initial_v3")}
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,results=results,initial=initial,screened=sum(m["screen"] for q in results for m in q["models"]),limitations="Fixed BTC/ETH/SOL basket; 50/25/25 chronological splits; next-open entry, one position per model, 8h maximum hold, 2R target; official crypto taker 0.04% plus assumed 0.02% execution per side; stress 0.10% total per side; 0.02% carry. Short rolling samples, no independent validation, no live orders or notifications.")
 
 
 
@@ -2597,8 +2608,8 @@ def v16_costs(q):
         for m in group.get("models",[]):
             net=m["test"]["r"];stress=m["stress_test"]["r"]
             # Identical trades, linear execution fee; carry allowance remains.
-            before=net+(net-stress)*2/3
-            result.append(dict(tf=group["tf"],rule=m["rule"],n=m["test"]["n"],before_execution=round(before,3),execution_cost_r=round(before-net,3),net=net,stress=stress,break_even_side_pct=round(.1*before/(before-net),4) if before>0 and before-net>0 else None))
+            before=net+(net-stress)*ODY_BASE/(ODY_STRESS-ODY_BASE)
+            result.append(dict(tf=group["tf"],rule=m["rule"],n=m["test"]["n"],before_execution=round(before,3),execution_cost_r=round(before-net,3),net=net,stress=stress,break_even_side_pct=round(100*ODY_BASE*before/(before-net),4) if before>0 and before-net>0 else None))
     return result
 
 def v16_fetch(d,coin,start,end):
@@ -2674,7 +2685,7 @@ def v16_replay(b,rates,signals,start,end):
             payments.append(max(pay,0.) if n in (j,k) else pay)
         if missing:i=k+1;continue
         gross=(side*(exitp-entry)-sum(payments))/risk
-        for fee,arr in zip((0.,.001,.0025),vals):arr.append(gross-fee*(entry+exitp)/risk)
+        for fee,arr in zip((0.,ODY_BASE,ODY_STRESS),vals):arr.append(gross-fee*(entry+exitp)/risk)
         i=k+1
     def met(arr):
         eq=peak=dd=0.
@@ -2689,7 +2700,7 @@ def v16_state(d,q):
     CREATE TABLE IF NOT EXISTS v16_rates(coin TEXT,t INTEGER,rate REAL,PRIMARY KEY(coin,t));
     CREATE TABLE IF NOT EXISTS v16_pages(coin TEXT,start INTEGER,end INTEGER,n INTEGER,PRIMARY KEY(coin,start,end));
     CREATE TABLE IF NOT EXISTS v16_context(coin TEXT,t INTEGER,funding REAL,oi REAL,mark REAL,premium REAL,PRIMARY KEY(coin,t));
-    CREATE TABLE IF NOT EXISTS v16_first(id TEXT PRIMARY KEY,body TEXT);
+    CREATE TABLE IF NOT EXISTS v16_first_cost17(id TEXT PRIMARY KEY,body TEXT);
     """)
     now=int(time.time()*1000);end=now-now%V16_H
     errors=[]
@@ -2754,8 +2765,8 @@ def v16_state(d,q):
                 screen=n>=4000 and train["net"]["n"]>=20 and min(valid["net"]["n"],test["net"]["n"])>=15 and all(x["net"]["r"]>0 and x["stress"]["r"]>0 for x in (train,valid,test)) and min(valid["net"]["pf"] or 0,test["net"]["pf"] or 0)>=1.25
                 models.append(dict(rule=rule,train=train,validation=valid,test=test,screen=screen))
             V16_CACHE.update(key=key,models=models)
-            if n>=4000:d.execute("INSERT OR IGNORE INTO v16_first VALUES('baseline',?)",(json.dumps(dict(start=times[0],end=times[-1],n=n,models=models)),));d.commit()
-    return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,errors=errors,matched_contiguous=n,models=models,screened=sum(m["screen"] for m in models),costs=v16_costs(q),limitations="Funding history from Hyperliquid; funding settlement approximated by hourly opens; no actual trust.trade fees. Context snapshots are newly collected, no historic open interest backtest. Partial funding tests are provisional; no signal promotion.")
+            if n>=4000:d.execute("INSERT OR IGNORE INTO v16_first_cost17 VALUES('baseline',?)",(json.dumps(dict(start=times[0],end=times[-1],n=n,models=models)),));d.commit()
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,feeds=feeds,errors=errors,matched_contiguous=n,models=models,screened=sum(m["screen"] for m in models),costs=v16_costs(q),limitations="Funding history from Hyperliquid; funding settlement approximated by hourly opens; published crypto taker fees plus estimated execution; actual fills not verified. Context snapshots are newly collected, no historic open interest backtest. Partial funding tests are provisional; no signal promotion.")
 
 def quant_main():
     DB.parent.mkdir(parents=True,exist_ok=True)
@@ -2786,6 +2797,7 @@ def quant_main():
             if z is None:continue
             c["sizing"]=z;setups.append(c)
         odyssey["scanner"]["setups"]=setups
+        odyssey["cost17"]=dict(source="https://help.upcomers.com/en/articles/16759717-fees-and-how-your-order-fills",crypto=dict(maker=.00015,taker=.0004,execution_allowance=.0002,base=ODY_BASE,stress=ODY_STRESS),index=dict(maker=.00003,taker=.00009,execution_allowance=.00005,base=.00014,stress=.0004),carry_allowance=ODY_CARRY,forward_journals="unchanged historical cost assumptions",sizing="stress costs")
         odyssey["alert_profile"]=dict(mode="EXPERIMENTAL_MANUAL",risk_budget_usd=ALERT_RISK_USD,reference_capital_usd=5000,max_leverage=20,margin_cap_usd=ALERT_MARGIN_CAP,margin_target_usd=ALERT_MARGIN_TARGET,notional_cap_usd=ALERT_NOTIONAL_CAP,automatic_orders=False,sizing_example=tg_size(dict(reference=100.,stop=99.,target=102.5,side="LONG",sz_decimals=3,source_max_leverage=20)))
         odyssey["telegram"]=telegram_state(d,odyssey)
         try:odyssey["fast14"]=fast_state(d,odyssey)
@@ -2807,7 +2819,7 @@ def quant_main():
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-16.0"
+    old["version"]="quant-17.0"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
