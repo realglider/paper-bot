@@ -2045,7 +2045,7 @@ def tg_message(c,z):
     expires=dt.datetime.fromtimestamp(c["expires_ms"]/1000,dt.timezone.utc).strftime("%H:%M UTC")
     margin_line="Modellhebel: "+str(z["leverage"])+"x | Margin: "+fmt(z["margin_usd"],2)+" $ ("+fmt(z["margin_pct"],2)+" %)"
     return "\n".join([
-        "ODYSSEY QUANT V13.1 | Challenge-Experiment",
+        "ODYSSEY QUANT V14.3 | LIVE-SIGNAL",
         "",
         ("🟢 LONG" if c["side"]=="LONG" else "🔴 SHORT")+" "+label+" | "+fmt(z["pct"],3)+" %",
         "Entry: "+fmt(z["entry"],z["n"])+" $",
@@ -2059,7 +2059,7 @@ def tg_message(c,z):
         "Netto-CRV: "+fmt(z["net_rr"],2)+":1",
         "",
         name+" | Gültig bis "+expires,
-        "Experimentell, nicht validiert. Kein Kontozugriff. Hebel, Menge, Kurs, freie Margin und Verlustlimits im Terminal prüfen; Einzelsetup, kein gemeinsames Portfolio-Budget. Prozent = Orderwert / 5.000 $.",
+        "Echte Marktdaten, manuelle Ausführung. Strategie nicht unabhängig validiert. Kein Kontozugriff: Kurs, Hebel, Margin und Verlustlimits im Terminal prüfen. Prozent = Orderwert / 5.000 $.",
         "https://solana-edge-mobile.vercel.app",
         "https://trade.upcomers.com"
     ])
@@ -2086,7 +2086,8 @@ def telegram_state(d,odyssey):
     d.execute("CREATE TABLE IF NOT EXISTS tg_manual_test_v1(id TEXT PRIMARY KEY,state TEXT,attempt INTEGER)")
     test_id="manual-test-20261202-01"
     test_row=d.execute("SELECT state FROM tg_manual_test_v1 WHERE id=?",(test_id,)).fetchone()
-    status["test"]=test_row[0] if test_row else "PENDING"
+    status["test"]=test_row[0] if test_row else "DISABLED"
+    status["mode"]="LIVE_MANUAL_SIGNALS_ONLY"
     d.commit()
     if time.monotonic()<TG_NEXT:return status
     TG_NEXT=time.monotonic()+25
@@ -2108,22 +2109,7 @@ def telegram_state(d,odyssey):
         if not pair["confirmed"]:
             # Acknowledgement is marked before sending to avoid repeats after timeout.
             d.execute("UPDATE tg_pair_v1 SET confirmed=1 WHERE k=?",(ident,));d.commit()
-            tg_call(token,"sendMessage",dict(chat_id=chat,text="✅ Odyssey Quant verbunden. Du erhältst neue experimentelle Setups aus dem Scanner. Kein automatischer Handel.\nhttps://solana-edge-mobile.vercel.app",link_preview_options={"is_disabled":True}))
-            return status
-        if not test_row:
-            d.execute("INSERT INTO tg_manual_test_v1 VALUES(?,'ATTEMPTED',?)",(test_id,int(time.time()*1000)));d.commit()
-            status["test"]="ATTEMPTED"
-            try:
-                # A fictitious example only: never put it in the actual signal list.
-                sample=dict(coin="TEST",label="TEST-COIN",side="LONG",strategy="utc_opening_range",reference=100.,stop=99.,target=102.5,sz_decimals=3,expires_ms=int(time.time()*1000)+900000)
-                z=tg_size(sample)
-                if z is None:raise RuntimeError("Test sizing failed")
-                message="🧪 TESTSIGNAL – NICHT HANDELN\nFiktive Preise und fiktives Instrument. Nur Versandtest.\n\n"+tg_message(sample,z)
-                tg_call(token,"sendMessage",dict(chat_id=chat,text=message,link_preview_options={"is_disabled":True}))
-                status["test"]="SENT"
-            except RuntimeError:
-                status["test"]="FAILED"
-            d.execute("UPDATE tg_manual_test_v1 SET state=? WHERE id=?",(status["test"],test_id));d.commit()
+            tg_call(token,"sendMessage",dict(chat_id=chat,text="✅ Odyssey Quant verbunden. Du erhältst ausschließlich aktuelle, gefilterte Live-Setups zur manuellen Ausführung. Kein automatischer Handel.\nhttps://solana-edge-mobile.vercel.app",link_preview_options={"is_disabled":True}))
             return status
         scanner=odyssey.get("scanner",{})
         if not scanner.get("rank_fresh"):return status
@@ -2321,7 +2307,7 @@ def fast_state(d,odyssey):
         markets.append(item)
     journal=[dict(rule=x[0],tf=x[1],state=x[2],n=x[3],net_r=round(x[4] or 0,3)) for x in d.execute("SELECT rule,tf,state,COUNT(*),SUM(net_r) FROM fast14_events GROUP BY rule,tf,state")]
     raw=sum(len(m.get("candidates",[])) for m in odyssey["markets"])
-    return dict(mode="RESEARCH_ONLY",updated_ms=now,breadth=dict(down=down,total=len(synced),expected=len(crypto)),legacy_raw=raw,legacy_setups=len(odyssey["scanner"]["setups"]),markets=markets,journal=journal,ready=sum(m["state"]=="RESEARCH" for m in markets),fresh=sum(not m["stale"] for m in markets),models=sum(len(m["models"]) for m in markets),screened=sum(mo["screen"] for m in markets for mo in m["models"]),hits=sum(len(m["hits"]) for m in markets),limitations="5m top-20 rotation, 1m BTC/ETH/SOL rotation; not tick streaming. Closed candles only, short rolling history, selection bias, independent paper observations not portfolio results. No real liquidation data. No orders from V14. Live research alerts are separate from trade signals.")
+    return dict(mode="RESEARCH_ONLY",updated_ms=now,breadth=dict(down=down,total=len(synced),expected=len(crypto)),legacy_raw=raw,legacy_setups=len(odyssey["scanner"]["setups"]),markets=markets,journal=journal,ready=sum(m["state"]=="RESEARCH" for m in markets),fresh=sum(not m["stale"] for m in markets),models=sum(len(m["models"]) for m in markets),screened=sum(mo["screen"] for m in markets for mo in m["models"]),hits=sum(len(m["hits"]) for m in markets),limitations="5m top-20 rotation, 1m BTC/ETH/SOL rotation; not tick streaming. Closed candles only, short rolling history, selection bias, independent paper observations not portfolio results. No real liquidation data. No orders or Telegram research alerts from V14. Research is shown on the website only.")
 
 
 
@@ -2492,13 +2478,11 @@ def quant_main():
         try:odyssey["fast14"]["breadth_models"]=breadth14_state(d,odyssey)
         except Exception as exc:
             odyssey["fast14"]["breadth_models"]=dict(state="ERROR",models=[],reason=type(exc).__name__)
-        try:odyssey["fast14"]["live_alerts"]=fast14_telegram(d,odyssey)
-        except Exception as exc:
-            d.rollback();odyssey["fast14"]["live_alerts"]=dict(enabled=True,state="ERROR",error=type(exc).__name__)
+        odyssey["fast14"]["live_alerts"]=dict(enabled=False,state="DISABLED",mode="RESEARCH_WEB_ONLY",automatic_orders=False)
     old["legacy_updated_at"]=old.get("updated_at")
     old["legacy_frozen"]=True
     old["updated_at"]=dt.datetime.now(dt.timezone.utc).isoformat()
-    old["version"]="quant-14.2"
+    old["version"]="quant-14.3"
     old["status"]="OK"
     old["error"]=None
     old["retry_at"]=None
