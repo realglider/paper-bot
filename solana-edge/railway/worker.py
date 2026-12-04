@@ -2049,7 +2049,13 @@ def tg_size(c):
         lev=min(cap,max(1,math.ceil(order/ALERT_MARGIN_TARGET)))
         margin=order/lev
         if margin>ALERT_MARGIN_CAP+1e-8:return None
-        return dict(entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec,leverage=lev,margin_usd=margin,margin_pct=100*margin/5000,net_rr=gain/loss,source_max_leverage=cap,risk_budget_usd=risk_budget)
+        trigger=round(2*entry-stop,n)
+        # Solve the same round-trip cost model as profit/loss for zero net P&L.
+        breakeven=entry*(1+side*(fee+ODY_CARRY))/(1-side*fee)
+        round_stop=math.ceil if side>0 else math.floor
+        breakeven=round_stop(breakeven*scale)/scale
+        trail_available=side*(trigger-breakeven)>0 and side*(target-trigger)>0
+        return dict(be_trigger=trigger if trail_available else None,be_stop=breakeven if trail_available else None,entry=entry,stop=stop,target=target,qty=qty,order=order,pct=100*order/5000,loss=qty*loss,profit=qty*gain,n=n,dec=dec,leverage=lev,margin_usd=margin,margin_pct=100*margin/5000,net_rr=gain/loss,source_max_leverage=cap,risk_budget_usd=risk_budget)
     except (KeyError,ValueError,TypeError,OverflowError,ZeroDivisionError):return None
 def tg_message(c,z):
     def fmt(x,n):
@@ -2064,6 +2070,7 @@ def tg_message(c,z):
         "Entry: "+fmt(z["entry"],z["n"])+" $",
         "TP: "+fmt(z["target"],z["n"])+" $",
         "SL: "+fmt(z["stop"],z["n"])+" $",
+        ("Bei Kurs "+("≥ " if c["side"]=="LONG" else "≤ ")+fmt(z["be_trigger"],z["n"])+" $: SL einmalig manuell auf "+fmt(z["be_stop"],z["n"])+" $ ziehen (Modell-Break-even inkl. Kosten)." if z["be_trigger"] is not None else "SL bis zum Ziel beibehalten: kein sinnvoller Break-even bei +1R."),
         "Menge: "+fmt(z["qty"],z["dec"])+" "+label,
         "Orderwert: "+fmt(z["order"],2)+" $",
         margin_line,
