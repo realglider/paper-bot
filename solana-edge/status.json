@@ -1,6 +1,6 @@
 {
   "version": "paper-2",
-  "updated_at": "2026-12-06T16:47:55+00:00",
+  "updated_at": "2026-12-06T22:57:47+00:00",
   "mode": "PAPER",
   "wallet_connected": false,
   "status": "OK",
@@ -18,7 +18,7 @@
   "diagnostics": {
     "observed": 37,
     "liquid": 18,
-    "volume_ok": 17,
+    "volume_ok": 18,
     "history_ok": 0,
     "momentum_ok": 0,
     "queued": 0
