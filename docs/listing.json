@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-09T02:04:31Z",
+ "updated": "2026-12-09T02:08:45Z",
  "started": "2026-11-14T23:05:09Z",
  "config": {
   "start": 1000.0,
@@ -39,20 +39,20 @@
   }
  },
  "summary": {
-  "equity": 983.42,
-  "pnl": -16.58,
-  "ret": -0.0166,
+  "equity": 983.12,
+  "pnl": -16.88,
+  "ret": -0.0169,
   "max_dd": -0.0266,
   "open": 1,
   "short_notional": 48.9,
-  "hedge_value": 47.72,
+  "hedge_value": 47.63,
   "hedge_lots": 1,
-  "hedge_pnl": -13.63,
+  "hedge_pnl": -13.72,
   "trades": 0,
   "wins": 0,
   "win_rate": null,
   "avg_ret": null,
-  "shorts_pnl": -2.96,
+  "shorts_pnl": -3.16,
   "fees": 0.07,
   "funding": 0.44
  },
@@ -62,12 +62,12 @@
    "listed": "2026-11-19",
    "since": "2026-11-23T00:05:41Z",
    "entry": 116.42677400000001,
-   "mark": 122.67,
+   "mark": 123.16,
    "stop": 174.640161,
    "exit": "2026-12-23",
    "notional": 48.9,
-   "pnl": -2.96,
-   "move": 0.0536,
+   "pnl": -3.16,
+   "move": 0.0578,
    "funding": 0.3
   }
  ],
@@ -1755,8 +1755,8 @@
    "eq": 983.48
   },
   {
-   "ts": "2026-12-09T02:04:31Z",
-   "eq": 983.42
+   "ts": "2026-12-09T02:08:45Z",
+   "eq": 983.12
   }
  ],
  "trades": [],
