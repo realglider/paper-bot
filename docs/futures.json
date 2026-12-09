@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-09T11:57:07Z",
+ "updated": "2026-12-09T12:01:21Z",
  "started": "2026-11-12T19:50:01Z",
  "config": {
   "start": 300.0,
@@ -66,7 +66,7 @@
   "avg_loss": 4.77,
   "fees": 0.37,
   "funding": 0.47,
-  "gross": 53.96,
+  "gross": 53.95,
   "leverage": 0.17,
   "open": 1,
   "liquidated": null
@@ -77,10 +77,10 @@
    "side": "short",
    "qty": 200.0,
    "entry": 0.297110566,
-   "mark": 0.26979,
+   "mark": 0.26976,
    "stop": 0.27322196002240595,
    "since": "2026-11-29T11:01:34Z",
-   "notional": 53.96,
+   "notional": 53.95,
    "margin": 5.94,
    "pnl": 7.22,
    "partial": true,
@@ -1763,152 +1763,152 @@
    "eq": 311.98
   },
   {
-   "ts": "2026-12-09T11:57:07Z",
+   "ts": "2026-12-09T12:01:21Z",
    "eq": 311.99
   }
  ],
  "watch": [
   {
    "coin": "XBT",
-   "close": 48546.7,
+   "close": 48558.3,
    "high": 81169.0,
    "low": 40795.0,
-   "atr": 760.3108188168181,
+   "atr": 755.8436381307383,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "ETH",
-   "close": 1447.04,
+   "close": 1442.11,
    "high": 2450.92,
    "low": 1235.75,
-   "atr": 21.698894472331403,
+   "atr": 21.598535247921603,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "SOL",
-   "close": 60.537,
+   "close": 60.677,
    "high": 98.15,
    "low": 51.603,
-   "atr": 0.958498141194456,
+   "atr": 0.9548041217721904,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "XRP",
-   "close": 0.80032,
+   "close": 0.79545,
    "high": 1.34243,
    "low": 0.64341,
-   "atr": 0.011523948705663334,
+   "atr": 0.011473081139870682,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "DOGE",
-   "close": 0.04886,
+   "close": 0.04865,
    "high": 0.07834,
    "low": 0.04153,
-   "atr": 0.0007472505541942354,
+   "atr": 0.000742591694254712,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "BNB",
-   "close": 450.32,
+   "close": 449.8,
    "high": 722.85,
    "low": 398.87,
-   "atr": 5.883150332061523,
+   "atr": 5.8643239049783,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "ADA",
-   "close": 0.12874,
+   "close": 0.12824,
    "high": 0.20148,
    "low": 0.10987,
-   "atr": 0.0018870707969504941,
+   "atr": 0.001881063616867179,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "LINK",
-   "close": 7.303,
+   "close": 7.29,
    "high": 11.938,
    "low": 6.864,
-   "atr": 0.10868210513730871,
+   "atr": 0.10824005018962989,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "AVAX",
-   "close": 5.708,
+   "close": 5.691,
    "high": 9.161,
    "low": 4.986,
-   "atr": 0.07950202665077655,
+   "atr": 0.07896783258389331,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "LTC",
-   "close": 35.39,
+   "close": 35.49,
    "high": 57.04,
    "low": 31.12,
-   "atr": 0.5082643912687823,
+   "atr": 0.5066399823175509,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "BCH",
-   "close": 188.07,
+   "close": 188.12,
    "high": 297.76,
    "low": 149.1,
-   "atr": 3.0103672830475374,
+   "atr": 3.0011625098548587,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "DOT",
-   "close": 0.5182,
+   "close": 0.5184,
    "high": 0.9951,
    "low": 0.46,
-   "atr": 0.00871553452997826,
+   "atr": 0.008675103765405628,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "NEAR",
-   "close": 2.809,
+   "close": 2.789,
    "high": 4.56,
    "low": 2.495,
-   "atr": 0.06562923622361766,
+   "atr": 0.0652735108201076,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "AAVE",
-   "close": 88.72,
+   "close": 88.58,
    "high": 140.92,
    "low": 70.82,
-   "atr": 1.4125819792456515,
+   "atr": 1.4070669298002219,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "UNI",
-   "close": 3.84,
+   "close": 3.821,
    "high": 7.818,
    "low": 3.366,
-   "atr": 0.0671090664623158,
+   "atr": 0.06699161916335189,
    "held": false,
    "blocked": 0
   },
   {
    "coin": "TRX",
-   "close": 0.27051,
-   "high": 0.34391,
+   "close": 0.26987,
+   "high": 0.34376,
    "low": 0.25359,
-   "atr": 0.0011847216927748678,
+   "atr": 0.0011906913213678408,
    "held": true,
    "blocked": 0
   }
