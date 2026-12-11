@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-11T05:35:24Z",
+ "updated": "2026-12-11T05:39:37Z",
  "started": "2026-11-12T19:50:01Z",
  "config": {
   "start": 300.0,
@@ -54,8 +54,8 @@
   }
  },
  "summary": {
-  "equity": 312.14,
-  "pnl": 12.14,
+  "equity": 312.16,
+  "pnl": 12.16,
   "ret": 0.0405,
   "max_dd": -0.161,
   "trades": 2,
@@ -66,7 +66,7 @@
   "avg_loss": 4.77,
   "fees": 0.37,
   "funding": 0.56,
-  "gross": 53.71,
+  "gross": 53.69,
   "leverage": 0.17,
   "open": 1,
   "liquidated": null
@@ -77,15 +77,15 @@
    "side": "short",
    "qty": 200.0,
    "entry": 0.297110566,
-   "mark": 0.26853,
+   "mark": 0.26847,
    "stop": 0.27322196002240595,
    "since": "2026-11-29T11:01:34Z",
-   "notional": 53.71,
+   "notional": 53.69,
    "margin": 5.94,
-   "pnl": 7.38,
+   "pnl": 7.39,
    "partial": true,
    "target": null,
-   "risk": 0.94,
+   "risk": 0.95,
    "reason": "Schluss 0.29723 unter dem 960-h-Tief 0.2981"
   }
  ],
@@ -1761,6 +1761,10 @@
   {
    "ts": "2026-12-11T05:35:24Z",
    "eq": 312.14
+  },
+  {
+   "ts": "2026-12-11T05:39:37Z",
+   "eq": 312.16
   }
  ],
  "watch": [
