@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-12T21:29:55Z",
+ "updated": "2026-12-12T21:34:07Z",
  "started": "2026-11-12T19:50:01Z",
  "config": {
   "start": 300.0,
@@ -54,41 +54,24 @@
   }
  },
  "summary": {
-  "equity": 311.21,
-  "pnl": 11.21,
-  "ret": 0.0374,
+  "equity": 311.14,
+  "pnl": 11.14,
+  "ret": 0.0371,
   "max_dd": -0.161,
-  "trades": 2,
-  "wins": 1,
-  "win_rate": 0.5,
-  "profit_factor": 2.0,
-  "avg_win": 9.54,
+  "trades": 3,
+  "wins": 2,
+  "win_rate": 0.6667,
+  "profit_factor": 3.34,
+  "avg_win": 7.96,
   "avg_loss": 4.77,
-  "fees": 0.37,
+  "fees": 0.4,
   "funding": 0.58,
-  "gross": 54.62,
-  "leverage": 0.18,
-  "open": 1,
+  "gross": 0,
+  "leverage": 0.0,
+  "open": 0,
   "liquidated": null
  },
- "positions": [
-  {
-   "coin": "TRX",
-   "side": "short",
-   "qty": 200.0,
-   "entry": 0.297110566,
-   "mark": 0.27309,
-   "stop": 0.27322196002240595,
-   "since": "2026-11-29T11:01:34Z",
-   "notional": 54.62,
-   "margin": 5.94,
-   "pnl": 6.44,
-   "partial": true,
-   "target": null,
-   "risk": 0.03,
-   "reason": "Schluss 0.29723 unter dem 960-h-Tief 0.2981"
-  }
- ],
+ "positions": [],
  "curve": [
   {
    "ts": "2026-11-12T19:50:01Z",
@@ -1759,8 +1742,8 @@
    "eq": 311.35
   },
   {
-   "ts": "2026-12-12T21:29:55Z",
-   "eq": 311.21
+   "ts": "2026-12-12T21:34:07Z",
+   "eq": 311.14
   }
  ],
  "watch": [
@@ -1905,11 +1888,28 @@
    "high": 0.32436,
    "low": 0.25359,
    "atr": 0.0009486498311732639,
-   "held": true,
-   "blocked": 0
+   "held": false,
+   "blocked": -1
   }
  ],
  "trades": [
+  {
+   "coin": "TRX",
+   "side": "short",
+   "qty": 400.0,
+   "entry": 0.297110566,
+   "exit": 0.27327660441441043,
+   "entry_ts": "2026-11-29T11:01:34Z",
+   "exit_ts": "2026-12-12T21:30:00Z",
+   "notional": 118.84,
+   "fees": 0.1041,
+   "funding": 0.4426,
+   "pnl": 6.3741,
+   "partial": true,
+   "r": 1.46,
+   "reason": "Schluss 0.29723 unter dem 960-h-Tief 0.2981",
+   "exit_reason": "nachgezogener Stop"
+  },
   {
    "coin": "TRX",
    "side": "short",

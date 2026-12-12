@@ -32,5 +32,22 @@
   "r": -0.95,
   "reason": "Schluss 0.30001 unter dem 960-h-Tief 0.30069",
   "exit_reason": "nachgezogener Stop"
+ },
+ {
+  "coin": "TRX",
+  "side": "short",
+  "qty": 400.0,
+  "entry": 0.297110566,
+  "exit": 0.27327660441441043,
+  "entry_ts": "2026-11-29T11:01:34Z",
+  "exit_ts": "2026-12-12T21:30:00Z",
+  "notional": 118.84,
+  "fees": 0.1041,
+  "funding": 0.4426,
+  "pnl": 6.3741,
+  "partial": true,
+  "r": 1.46,
+  "reason": "Schluss 0.29723 unter dem 960-h-Tief 0.2981",
+  "exit_reason": "nachgezogener Stop"
  }
 ]
