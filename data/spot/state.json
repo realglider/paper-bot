@@ -2,13 +2,13 @@
  "cash": 700.0,
  "positions": {},
  "last_exit": {},
- "last_scan": 1797379200000,
+ "last_scan": 1797465600000,
  "fees": 0.0,
  "scan": {
-  "ts": "2026-12-16T00:02:54Z",
-  "day": "2026-12-15",
-  "checked": 126,
-  "liquid": 35,
+  "ts": "2026-12-17T00:06:07Z",
+  "day": "2026-12-16",
+  "checked": 94,
+  "liquid": 33,
   "signals": []
  },
  "started": "2026-11-12T19:47:15Z",

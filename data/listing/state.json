@@ -8,8 +8,8 @@
    "stop": 174.640161,
    "notional": 48.89924508,
    "ts": 1795392341569,
-   "checked": 1797465660000,
-   "funded": 1797465714907,
+   "checked": 1797465960000,
+   "funded": 1797465994548,
    "exit_at": 1797984000000,
    "listed": 1795078800000,
    "fee": 0.029339547047999997,
@@ -20,7 +20,7 @@
   "lots": 1,
   "qty": 0.001,
   "entry": 61175.93274,
-  "funded": 1797465714907,
+  "funded": 1797465994548,
   "realized": -0.18847154374400005
  },
  "seen": {
@@ -753,9 +753,14 @@
   "FRHC": "Aktien-Token",
   "IGV": "Aktien-Token",
   "JNJ": "Aktien-Token",
-  "NIO": "Aktien-Token"
+  "NIO": "Aktien-Token",
+  "ANDD": "Aktien-Token",
+  "ANUU": "Aktien-Token",
+  "BAC": "Aktien-Token",
+  "NVD": "Aktien-Token",
+  "XBI": "Aktien-Token"
  },
- "last_scan": 1797379200000,
+ "last_scan": 1797465600000,
  "fees": 0.06604510669199999,
  "funding": 0.5557748159,
  "started": "2026-11-14T23:05:09Z",
