@@ -1,6 +1,6 @@
 {
   "version": "paper-2",
-  "updated_at": "2026-12-17T08:53:47+00:00",
+  "updated_at": "2026-12-17T15:36:36+00:00",
   "mode": "PAPER",
   "wallet_connected": false,
   "status": "OK",
@@ -13,12 +13,12 @@
   "positions": [],
   "closed_trades": [],
   "pending": [],
-  "observed_pools": 38,
+  "observed_pools": 37,
   "notes": [],
   "diagnostics": {
-    "observed": 38,
-    "liquid": 22,
-    "volume_ok": 21,
+    "observed": 37,
+    "liquid": 21,
+    "volume_ok": 20,
     "history_ok": 0,
     "momentum_ok": 0,
     "queued": 0
