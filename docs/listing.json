@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-20T23:37:38Z",
+ "updated": "2026-12-20T23:41:54Z",
  "started": "2026-11-14T23:05:09Z",
  "config": {
   "start": 1000.0,
@@ -39,15 +39,15 @@
   }
  },
  "summary": {
-  "equity": 986.38,
-  "pnl": -13.62,
+  "equity": 986.4,
+  "pnl": -13.6,
   "ret": -0.0136,
   "max_dd": -0.0266,
   "open": 1,
   "short_notional": 48.9,
-  "hedge_value": 46.32,
+  "hedge_value": 46.33,
   "hedge_lots": 1,
-  "hedge_pnl": -15.09,
+  "hedge_pnl": -15.08,
   "trades": 0,
   "wins": 0,
   "win_rate": null,
@@ -1707,8 +1707,8 @@
    "eq": 986.6
   },
   {
-   "ts": "2026-12-20T23:37:38Z",
-   "eq": 986.38
+   "ts": "2026-12-20T23:41:54Z",
+   "eq": 986.4
   }
  ],
  "trades": [],
