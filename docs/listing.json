@@ -1,5 +1,5 @@
 {
- "updated": "2026-12-30T23:58:08Z",
+ "updated": "2026-12-31T00:03:08Z",
  "started": "2026-11-14T23:05:09Z",
  "config": {
   "start": 1000.0,
@@ -60,7 +60,7 @@
  "upcoming": [],
  "skipped": {
   "vor Start gelistet": 551,
-  "Aktien-Token": 183,
+  "Aktien-Token": 188,
   "gehandelt": 1
  },
  "curve": [
@@ -1689,7 +1689,7 @@
    "eq": 986.07
   },
   {
-   "ts": "2026-12-30T23:58:08Z",
+   "ts": "2026-12-31T00:03:08Z",
    "eq": 986.07
   }
  ],

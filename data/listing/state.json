@@ -5,7 +5,7 @@
   "lots": 0,
   "qty": 0.0,
   "entry": 0.0,
-  "funded": 1798675088858,
+  "funded": 1798675388824,
   "realized": -13.496335822021999
  },
  "seen": {
@@ -743,9 +743,14 @@
   "ANUU": "Aktien-Token",
   "BAC": "Aktien-Token",
   "NVD": "Aktien-Token",
-  "XBI": "Aktien-Token"
+  "XBI": "Aktien-Token",
+  "ABBV": "Aktien-Token",
+  "CEG": "Aktien-Token",
+  "EIDO": "Aktien-Token",
+  "OXY": "Aktien-Token",
+  "SMR": "Aktien-Token"
  },
- "last_scan": 1798588800000,
+ "last_scan": 1798675200000,
  "fees": 0.12419447167199998,
  "funding": 0.70636644103,
  "started": "2026-11-14T23:05:09Z",
